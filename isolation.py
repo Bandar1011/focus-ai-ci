@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from pathlib import Path
 import platform
 import pwd
+import re
 import shutil
 import signal
 import stat
@@ -231,6 +232,17 @@ class PrivateUser:
         return [int(parts[1]) for row in rows.splitlines() if len(parts := row.split()) == 3
                 and int(parts[0]) == self.uid and not parts[2].startswith("Z")]
 
+    def unmount_metal_toolchain(self):
+        mounts = self.home / "Library/Developer/DVTDownloads/MetalToolchain/mounts"
+        listing = subprocess.check_output(["/sbin/mount"], text=True, timeout=30)
+        for row in listing.splitlines():
+            details = row.partition(" on ")[2]
+            mount_point, _, options = details.rpartition(" (")
+            mount = Path(mount_point)
+            if (mount.parent == mounts and re.fullmatch(r"[0-9a-f]{40}", mount.name)
+                    and "read-only" in options.removesuffix(")").split(", ")):
+                self.sudo("/usr/sbin/diskutil", "unmount", mount)
+
     def close(self):
         try:
             if self.created:
@@ -252,6 +264,8 @@ class PrivateUser:
                 finally:
                     self.sudo("dscl", ".", "-delete", "/Users/" + self.username) if self.macos else self.sudo("userdel", self.username)
                     self.created = False
+                    if self.macos:
+                        self.unmount_metal_toolchain()
                     self.sudo("rm", "-rf", self.home)
         finally:
             for output in self.logs.values():

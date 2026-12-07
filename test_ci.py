@@ -529,6 +529,34 @@ class ExecutionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"GitHub-hosted"):
                 isolation.PrivateUser(self.root,["isolation.log"])
 
+    def test_macos_cleanup_unmounts_only_the_worker_read_only_metal_volume(self):
+        worker = object.__new__(isolation.PrivateUser)
+        worker.home = self.root / "worker"
+        worker.uid, worker.username = 60001, "ciworker"
+        worker.created, worker.moved, worker.macos = True, False, True
+        worker.logs = {}
+        suffix = Path("Library/Developer/DVTDownloads/MetalToolchain/mounts")
+        owned = worker.home / suffix / ("a" * 40)
+        writable = worker.home / suffix / ("b" * 40)
+        outside = self.root / "other" / suffix / ("a" * 40)
+        other_path = worker.home / "other-mounts" / ("a" * 40)
+        listing = "\n".join([
+            f"/dev/disk9s1 on {owned} (apfs, local, read-only)",
+            f"/dev/disk10s1 on {writable} (apfs, local)",
+            f"/dev/disk11s1 on {outside} (apfs, local, read-only)",
+            f"/dev/disk12s1 on {other_path} (apfs, local, read-only)",
+        ])
+        with patch.object(worker, "active", return_value=[]), \
+                patch.object(worker, "sudo", return_value=subprocess.CompletedProcess([], 0)) as sudo, \
+                patch.object(isolation.subprocess, "check_output", return_value=listing):
+            worker.close()
+        affected = [command.args for command in sudo.call_args_list
+                    if command.args[0] in ("/usr/sbin/diskutil", "rm")]
+        self.assertEqual(affected, [
+            ("/usr/sbin/diskutil", "unmount", owned),
+            ("rm", "-rf", worker.home),
+        ])
+
     def test_cleanup_removes_owned_source_evidence_and_cache_but_preserves_ciphertext(self):
         root = self.root / "ci-private"
         ci.prepare(root, "17-1")
