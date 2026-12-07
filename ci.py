@@ -224,7 +224,8 @@ def control_scripts_tree(source, revision):
                  and SHA.fullmatch(entry["sha"])), None)
 
 
-def restore_verified_pass(source, public, candidate, kind, pipeline_sha, recipient, previous, matched):
+def verified_pass(source, public, candidate, kind, pipeline_sha, recipient, previous, matched):
+    """The request and control revision of a trusted pass that still covers the candidate's inputs."""
     if not matched or matched[3] != "passed" or previous.get("state") != "success":
         return None
     key, control, _ = matched.groups()
@@ -249,12 +250,66 @@ def restore_verified_pass(source, public, candidate, kind, pipeline_sha, recipie
     if (run["status"] != "completed" or run.get("conclusion") != "success"
             or not trusted_run(run, public.repository, pipeline_sha, key, kind)):
         return None
+    return key, control
+
+
+def restore_verified_pass(source, public, candidate, kind, pipeline_sha, recipient, previous, matched):
+    verified = verified_pass(source, public, candidate, kind, pipeline_sha, recipient, previous, matched)
+    if not verified:
+        return None
+    key, control = verified
     latest = latest_statuses(source, candidate.source_sha).get("ci/public-" + kind)
     if latest != previous and not SNAPSHOT.fullmatch((latest or {}).get("description", "")):
         return None
     publish(source, replace(candidate, control_sha=control), kind, key, "passed",
             "success", previous["target_url"], latest)
     return key
+
+
+def identical_ancestors(source, sha, limit=8):
+    """Ancestors with exactly the same files, reached only through commits that also have them.
+
+    A merge that brings in nothing else, such as a promotion, has the same tree as one of its parents.
+    """
+    def commit(revision):
+        value = source.api("GET", "git/commits/" + revision)
+        return value["tree"]["sha"], [parent["sha"] for parent in value["parents"]]
+
+    found = []
+    try:
+        tree, parents = commit(sha)
+        for _ in range(limit):
+            if not parents:
+                break
+            parent = parents.pop(0)
+            if not SHA.fullmatch(parent):
+                break
+            parent_tree, older = commit(parent)
+            if parent_tree == tree:
+                found.append(parent)
+                parents.extend(older)
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+    return found
+
+
+def reuse_identical_code(source, public, candidate, kind, pipeline_sha, recipient):
+    context = "ci/public-" + kind
+    latest = latest_statuses(source, candidate.source_sha).get(context)
+    if latest and latest.get("state") != "success" and not SNAPSHOT.fullmatch(latest.get("description", "")):
+        return None
+    for sha in identical_ancestors(source, candidate.source_sha):
+        previous = latest_statuses(source, sha, final_only=True).get(context)
+        matched = STATUS_KEY.fullmatch((previous or {}).get("description", ""))
+        verified = verified_pass(source, public, replace(candidate, source_sha=sha, source_ref=sha),
+                                 kind, pipeline_sha, recipient, previous, matched)
+        if verified:
+            key, control = verified
+            publish(source, replace(candidate, control_sha=control), kind, key, "passed",
+                    "success", previous["target_url"], latest)
+            return key
+    return None
 
 
 def cancel_replaced_workers(public, candidate, kind, keep):
@@ -287,8 +342,13 @@ def dispatch_request(source, public, candidate, kind, pipeline_sha, recipient, f
     key = request_key(kind, candidate.source_sha, candidate.control_sha, pipeline_sha, recipient)
     previous = latest_statuses(source, candidate.source_sha, final_only=True).get("ci/public-" + kind)
     matched = STATUS_KEY.fullmatch((previous or {}).get("description", ""))
-    if not force and (proof := restore_verified_pass(
-            source, public, candidate, kind, pipeline_sha, recipient, previous, matched)):
+    proof = None
+    if not force:
+        proof = restore_verified_pass(source, public, candidate, kind, pipeline_sha, recipient, previous, matched)
+        # This commit's own failed or unfinished check is never replaced by another commit's pass.
+        if not proof and (previous is None or previous.get("state") == "success"):
+            proof = reuse_identical_code(source, public, candidate, kind, pipeline_sha, recipient)
+    if proof:
         cancel_replaced_workers(public, candidate, kind, proof)
         return "passed"
     phase = matched[3] if matched and matched[1] == key else None
