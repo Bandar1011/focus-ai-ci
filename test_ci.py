@@ -64,6 +64,8 @@ class FakeAPI:
 
     def api(self, method, path, value=None):
         if method == "GET":
+            if path.startswith("git/commits/") and path not in self.responses:
+                raise HTTPError("", 404, "unknown commit", {}, None)
             response = self.responses[path]
             if isinstance(response, BaseException): raise response
             return response
@@ -137,6 +139,63 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual([value["description"] for _, value in source.writes], [passed["description"]])
                 self.assertEqual(source.writes[-1][1]["target_url"], passed["target_url"])
                 self.assertFalse(public.writes)
+
+    def promotion(self, tree="t", proof_phase="passed", own=(), control=None):
+        """development's green commit, promoted to staging and then production by merge commits."""
+        green = replace(CANDIDATE, control_sha=CANDIDATE.source_sha)
+        staging, production, old = "1" * 40, "2" * 40, "3" * 40
+        passed = dict(status(phase=proof_phase, candidate=green), state="success" if proof_phase == "passed" else "failure")
+        commit = lambda tree, *parents: dict(tree=dict(sha=tree), parents=[dict(sha=sha) for sha in parents])
+        source = FakeAPI(SOURCE, rows={"commits/" + green.source_sha + "/statuses": [passed],
+                                       "commits/" + production + "/statuses": list(own)},
+                         responses={"git/commits/" + production: commit(tree, old, staging),
+                                    "git/commits/" + staging: commit("t", old, green.source_sha),
+                                    "git/commits/" + green.source_sha: commit("t", old),
+                                    "git/commits/" + old: commit("other")})
+        current = replace(green, source_sha=production, source_ref=production, control_sha=control or green.control_sha)
+        return source, current, passed
+
+    def test_promotion_merges_reuse_the_pass_of_identical_code(self):
+        source, current, passed = self.promotion()
+        public = self.public(run(request=key(replace(CANDIDATE, control_sha=CANDIDATE.source_sha))), artifact=False)
+        for attempt in range(2):  # Asking again neither tests nor publishes again.
+            self.assertEqual(self.dispatch(source, public, candidate=current), "passed")
+            self.assertEqual([(path, value["state"], value["description"], value["target_url"]) for path, value in source.writes],
+                             [("statuses/" + current.source_sha, "success", passed["description"], passed["target_url"])])
+        self.assertFalse(public.writes)
+
+    def test_different_code_or_an_unproved_parent_is_tested(self):
+        for changes in (dict(tree="conflict-resolution"), dict(proof_phase="failed")):
+            with self.subTest(**changes):
+                source, current, _ = self.promotion(**changes)
+                public = self.public(run(request=key(replace(CANDIDATE, control_sha=CANDIDATE.source_sha))))
+                self.assertEqual(self.dispatch(source, public, candidate=current), "dispatched")
+                self.assertEqual(public.writes[0][1]["inputs"]["request"], key(current))
+
+    def test_identical_code_is_tested_when_the_check_scripts_changed(self):
+        source, current, _ = self.promotion(control="e" * 40)
+        for revision in (CANDIDATE.source_sha, current.control_sha):
+            source.responses["git/trees/" + revision] = dict(
+                truncated=False, tree=[dict(path="scripts", type="tree", sha=revision)])
+        public = self.public(run(request=key(replace(CANDIDATE, control_sha=CANDIDATE.source_sha))))
+        self.assertEqual(self.dispatch(source, public, candidate=current), "dispatched")
+
+    def test_untrusted_or_forced_identical_code_is_tested(self):
+        proof = key(replace(CANDIDATE, control_sha=CANDIDATE.source_sha))
+        for worker, force in ((run(request=proof, head_sha="9" * 40), False), (run(request=proof, conclusion="failure"), False),
+                              (run(request=proof), True)):
+            with self.subTest(worker=worker["conclusion"], force=force):
+                source, current, _ = self.promotion()
+                self.assertEqual(self.dispatch(source, self.public(worker), candidate=current, force=force), "dispatched")
+
+    def test_identical_code_never_replaces_the_commits_own_failure(self):
+        _, current, _ = self.promotion()
+        failed = dict(status(phase="failed", candidate=current), state="failure")
+        source, current, _ = self.promotion(own=[failed])
+        public = self.public(run(request=key(current), conclusion="failure"))
+        self.assertEqual(self.dispatch(source, public, candidate=current), "superseded")
+        self.assertFalse(any(value["state"] == "success" for _, value in source.writes))
+        self.assertFalse(public.writes)
 
     def test_changed_control_scripts_require_fresh_verification(self):
         original = replace(CANDIDATE, control_sha=CANDIDATE.source_sha)
