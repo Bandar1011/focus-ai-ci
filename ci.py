@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -199,7 +199,8 @@ def finish(source, public, run, recipient):
         return "superseded"
     if run["status"] != "completed":
         return "active"
-    if run.get("conclusion") == "success" and report_available(public, run, kind, key):
+    confirmed = matched[3] == "passed" and worker_status.get("state") == "success"
+    if run.get("conclusion") == "success" and (confirmed or report_available(public, run, kind, key)):
         phase, state = "passed", "success"
     elif run.get("conclusion") == "failure":
         phase, state = "failed", "failure"
@@ -209,10 +210,87 @@ def finish(source, public, run, recipient):
     return phase
 
 
+def control_scripts_tree(source, revision):
+    try:
+        tree = source.api("GET", "git/trees/" + revision)
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        return None
+    if tree.get("truncated") is not False:
+        return None
+    return next((entry["sha"] for entry in tree["tree"]
+                 if entry["path"] == "scripts" and entry["type"] == "tree"
+                 and SHA.fullmatch(entry["sha"])), None)
+
+
+def restore_verified_pass(source, public, candidate, kind, pipeline_sha, recipient, previous, matched):
+    if not matched or matched[3] != "passed" or previous.get("state") != "success":
+        return None
+    key, control, _ = matched.groups()
+    if key != request_key(kind, candidate.source_sha, control, pipeline_sha, recipient):
+        return None
+    if control != candidate.control_sha:
+        # A check that ran with its source as control did not skip script tests.
+        if kind == "quick" and control != candidate.source_sha:
+            return None
+        prior_tree = control_scripts_tree(source, control)
+        if not prior_tree or prior_tree != control_scripts_tree(source, candidate.control_sha):
+            return None
+    run_id = run_id_from_url(previous.get("target_url"), public.repository)
+    if not run_id:
+        return None
+    try:
+        run = public.api("GET", f"actions/runs/{run_id}")
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        return None
+    if (run["status"] != "completed" or run.get("conclusion") != "success"
+            or not trusted_run(run, public.repository, pipeline_sha, key, kind)):
+        return None
+    latest = latest_statuses(source, candidate.source_sha).get("ci/public-" + kind)
+    if latest != previous and not SNAPSHOT.fullmatch((latest or {}).get("description", "")):
+        return None
+    publish(source, replace(candidate, control_sha=control), kind, key, "passed",
+            "success", previous["target_url"], latest)
+    return key
+
+
+def cancel_replaced_workers(public, candidate, kind, keep):
+    group = f"{kind}-{candidate.slot}"
+    try:
+        active = public.api("GET", f"actions/concurrency_groups/{group}")
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        return
+    for member in active["group_members"]:
+        run_id = member.get("run_id")
+        if type(run_id) is not int or run_id <= 0:
+            continue
+        run = public.api("GET", f"actions/runs/{run_id}")
+        title = TITLE.fullmatch(run.get("display_title", ""))
+        pipeline = run.get("head_sha") or ""
+        if (not title or title[2] != candidate.slot or title[3] == keep
+                or run.get("status") == "completed" or not SHA.fullmatch(pipeline)
+                or not trusted_run(run, public.repository, pipeline, title[3], kind)):
+            continue
+        try:
+            public.api("POST", f"actions/runs/{run_id}/cancel")
+        except HTTPError as error:
+            if error.code != 409:
+                raise
+
+
 def dispatch_request(source, public, candidate, kind, pipeline_sha, recipient, force=False):
     key = request_key(kind, candidate.source_sha, candidate.control_sha, pipeline_sha, recipient)
     previous = latest_statuses(source, candidate.source_sha, final_only=True).get("ci/public-" + kind)
     matched = STATUS_KEY.fullmatch((previous or {}).get("description", ""))
+    if not force and (proof := restore_verified_pass(
+            source, public, candidate, kind, pipeline_sha, recipient, previous, matched)):
+        cancel_replaced_workers(public, candidate, kind, proof)
+        return "passed"
     phase = matched[3] if matched and matched[1] == key else None
     workflow_url = "https://github.com/" + public.repository + "/actions/workflows/verify.yml"
     if phase:
@@ -315,16 +393,21 @@ def controller():
             result = dispatch_request(source, public, current, kind, pipeline, recipient)
         print(json.dumps(dict(result=result)))
         return
+    force = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("CI_FORCE") == "true"
     node_id = os.environ.get("CI_REQUEST_STATUS", "")
     if node_id:
         candidate, _ = load_snapshot(source, node_id, kind, selected_slot, pipeline, recipient, allow_draft=True)
+        if not force:
+            candidate = current_candidate(source, selected_slot)
+            if candidate is None:
+                print(json.dumps(dict(result="superseded")))
+                return
     else:
         default_ref = os.environ.get("CI_SOURCE_DEFAULT_REF", "development")
         commit = source.api("GET", "commits/" + quote(default_ref, safe=""))["sha"]
         if not SHA.fullmatch(commit) or selected_slot != slot_key(source.repository, "refs/heads/" + default_ref):
             raise ValueError("Default branch routing does not match the private source.")
         candidate = Candidate(commit, commit, commit, selected_slot)
-    force = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("CI_FORCE") == "true"
     result = dispatch_request(source, public, candidate, kind, pipeline, recipient, force)
     if kind == "quick" and (current := current_candidate(source, selected_slot)) and current != candidate:
         result = dispatch_request(source, public, current, kind, pipeline, recipient)
