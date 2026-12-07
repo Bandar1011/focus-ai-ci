@@ -1,4 +1,5 @@
 import contextlib
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -90,7 +91,9 @@ class ControllerTests(unittest.TestCase):
         worker = worker or run()
         reports = [dict(name=f"report-quick-{key()}-attempt-{worker['run_attempt']}",
                         expired=False, size_in_bytes=800)] if artifact else []
-        return FakeAPI(PUBLIC, {"actions/runs/17":worker}, {"actions/runs/17/artifacts":reports})
+        group = f"actions/concurrency_groups/quick-{CANDIDATE.slot}"
+        responses = {"actions/runs/17": worker, group: HTTPError("", 404, "inactive", {}, None)}
+        return FakeAPI(PUBLIC, responses, {"actions/runs/17/artifacts":reports})
 
     def dispatch(self, source, public, **changes):
         values = dict(candidate=CANDIDATE,kind="quick",pipeline_sha=PIPELINE,recipient=RECIPIENT)
@@ -116,6 +119,65 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.dispatch(source,public),"active")
         self.assertFalse(public.writes)
         self.assertEqual(source.writes[-1][1]["target_url"],run()["html_url"])
+
+    def test_promotions_keep_a_published_pass_after_the_report_expires(self):
+        original = replace(CANDIDATE, control_sha=CANDIDATE.source_sha)
+        for branch in ("staging", "production"):
+            with self.subTest(branch=branch):
+                current = replace(original, control_sha="e" * 40, slot=ci.slot_key(SOURCE, "refs/heads/" + branch))
+                passed = dict(status(phase="passed", candidate=original), state="success")
+                draft = dict(context="ci/public-quick", state="pending",
+                             description=f"control:{current.control_sha} slot:{current.slot} queued")
+                tree = dict(truncated=False, tree=[dict(path="scripts", type="tree", sha="a" * 40)])
+                source = self.source([draft, passed], responses={
+                    "git/trees/" + original.control_sha: tree, "git/trees/" + current.control_sha: tree})
+                public = self.public(run(request=key(original)), artifact=False)
+                public.responses[f"actions/concurrency_groups/quick-{current.slot}"] = dict(group_members=[])
+                self.assertEqual(self.dispatch(source, public, candidate=current), "passed")
+                self.assertEqual([value["description"] for _, value in source.writes], [passed["description"]])
+                self.assertEqual(source.writes[-1][1]["target_url"], passed["target_url"])
+                self.assertFalse(public.writes)
+
+    def test_changed_control_scripts_require_fresh_verification(self):
+        original = replace(CANDIDATE, control_sha=CANDIDATE.source_sha)
+        current = replace(original, control_sha="e" * 40)
+        passed = dict(status(phase="passed", candidate=original), state="success")
+        trees = {f"git/trees/{revision}": dict(truncated=False, tree=[dict(path="scripts", type="tree", sha=revision)])
+                 for revision in (original.control_sha, current.control_sha)}
+        source = self.source([passed], responses=trees)
+        public = self.public(run(request=key(original)), artifact=False)
+        self.assertEqual(self.dispatch(source, public, candidate=current), "dispatched")
+        self.assertEqual(public.writes[0][1]["inputs"]["request"], key(current))
+
+    def test_existing_pass_cancels_only_the_replaced_active_worker(self):
+        passed = dict(status(phase="passed"), state="success")
+        source, public = self.source([passed]), self.public(artifact=False)
+        group = f"actions/concurrency_groups/quick-{CANDIDATE.slot}"
+        public.responses[group] = dict(group_members=[dict(run_id=number) for number in (18, 19, 20)])
+        public.responses["actions/runs/18"] = run(id=18, request="e" * 64, status="in_progress")
+        public.responses["actions/runs/19"] = run(id=19, status="queued")
+        unrelated = run(id=20, request="e" * 64, status="in_progress")
+        unrelated["display_title"] = unrelated["display_title"].replace(CANDIDATE.slot, "c" * 16)
+        public.responses["actions/runs/20"] = unrelated
+        self.assertEqual(self.dispatch(source, public), "passed")
+        self.assertEqual(public.writes, [("actions/runs/18/cancel", None)])
+        self.assertFalse(source.writes)
+
+    def test_delayed_dispatch_only_queues_the_current_source_commit(self):
+        source, public = self.source(), self.public()
+        public.responses["git/ref/heads/main"] = dict(object=dict(sha=PIPELINE))
+        current = replace(CANDIDATE, source_sha="f" * 40, source_ref="f" * 40)
+        values = dict(GITHUB_REF="refs/heads/main", GITHUB_SHA=PIPELINE, GITHUB_REPOSITORY=PUBLIC,
+                      CI_SOURCE_REPOSITORY=SOURCE, CI_SOURCE_TOKEN="source-token", GH_TOKEN="public-token",
+                      REPORT_RECIPIENT=RECIPIENT, CI_SELECTED_SLOT=CANDIDATE.slot, CI_SELECTED_KIND="quick",
+                      CI_COMPLETED_RUN_ID="", CI_REQUEST_STATUS=NODE, GITHUB_EVENT_NAME="workflow_dispatch",
+                      CI_FORCE="false")
+        with patch.dict(os.environ, values), patch.object(ci, "GitHub", side_effect=[source, public]), \
+                patch.object(ci, "current_candidate", return_value=current), contextlib.redirect_stdout(io.StringIO()):
+            ci.controller()
+        self.assertEqual(len(public.writes), 1)
+        self.assertEqual(public.writes[0][1]["inputs"]["request"], key(current))
+        self.assertEqual({path for path, _ in source.writes}, {"statuses/" + current.source_sha})
 
     def test_completion_reconciliation_never_requeues_a_completed_worker_with_stale_reads(self):
         source, public = self.source([status()]), self.public()
