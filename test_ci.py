@@ -682,7 +682,7 @@ class EncryptionTests(unittest.TestCase):
         (self.evidence / "receipt.json").write_text(json.dumps(dict(source_sha="a" * 40, status="passed")))
         (self.evidence / "execution.log").write_text("private source and detailed test output")
 
-    def test_cache_identity_reads_git_tree_and_tracks_nested_locks(self):
+    def test_cache_identity_reads_git_tree_and_tracks_root_and_nested_locks(self):
         source = self.root / "worker/source"
         source.mkdir(parents=True)
         (source / "scripts").mkdir()
@@ -706,9 +706,14 @@ class EncryptionTests(unittest.TestCase):
             return warm.identity(self.root, b"fixture")
 
         with patch.object(subprocess, "check_output", side_effect=output):
+            root_lock = source / "Package.resolved"
+            root_only = commit(root_lock, "one")
             first = commit(lock, "first")
+            self.assertNotEqual(root_only, first)
             self.assertEqual(first, commit(source / "unrelated", "change"))
-            self.assertNotEqual(first, commit(lock, "second"))
+            second = commit(lock, "second")
+            self.assertNotEqual(first, second)
+            self.assertNotEqual(second, commit(root_lock, "two"))
 
     def test_cache_writes_require_a_verified_default_branch_build(self):
         env = dict(GITHUB_REF="refs/heads/main", GITHUB_RUN_ID="17", GITHUB_RUN_ATTEMPT="1",

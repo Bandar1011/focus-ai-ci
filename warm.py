@@ -20,7 +20,7 @@ def identity(root, secret):
         raise ValueError("Invalid toolchain")
     version = subprocess.check_output([f"/Applications/Xcode_{xcode}.app/Contents/Developer/usr/bin/xcodebuild", "-version"])
     tree = subprocess.check_output(["git", "-C", str(source), "ls-tree", "-rz", "HEAD"])
-    pins = [item for item in tree.split(b"\0") if item.endswith(b"/Package.resolved")]
+    pins = [item for item in tree.split(b"\0") if item.partition(b"\t")[2].split(b"/")[-1] == b"Package.resolved"]
     if not pins:
         raise ValueError("Missing package lock")
     inputs = [b"dependencies-v1", os.uname().machine.encode(), version, config, *pins]
