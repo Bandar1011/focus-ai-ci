@@ -266,11 +266,22 @@ def restore_verified_pass(source, public, candidate, kind, pipeline_sha, recipie
     return key
 
 
-def identical_ancestors(source, sha, limit=8):
-    """Ancestors with exactly the same files, reached only through commits that also have them.
+# Only directories absent from the native worker can be ignored. Unknown entries,
+# including project configuration and documentation with build inputs, stay in scope.
+NON_NATIVE = {"website", "app-store", "services", "supabase", "superwall"}
 
-    A merge that brings in nothing else, such as a promotion, has the same tree as one of its parents.
-    """
+
+def native_inputs(source, tree):
+    listing = source.api("GET", "git/trees/" + tree)
+    if listing.get("truncated") is not False:
+        return None
+    return sorted((item["path"], item["mode"], item["type"], item["sha"])
+                  for item in listing["tree"]
+                  if not (item["type"] == "tree" and item["path"] in NON_NATIVE))
+
+
+def identical_ancestors(source, sha, kind, limit=8):
+    """Only traverse parents that have identical inputs for this check."""
     def commit(revision):
         value = source.api("GET", "git/commits/" + revision)
         return value["tree"]["sha"], [parent["sha"] for parent in value["parents"]]
@@ -278,16 +289,27 @@ def identical_ancestors(source, sha, limit=8):
     found = []
     try:
         tree, parents = commit(sha)
+        inputs = None
+        seen = set()
         for _ in range(limit):
             if not parents:
                 break
             parent = parents.pop(0)
             if not SHA.fullmatch(parent):
                 break
+            if parent in seen:
+                continue
+            seen.add(parent)
             parent_tree, older = commit(parent)
-            if parent_tree == tree:
-                found.append(parent)
-                parents.extend(older)
+            if parent_tree != tree:
+                if kind != "full":
+                    continue
+                if inputs is None:
+                    inputs = native_inputs(source, tree)
+                if not inputs or inputs != native_inputs(source, parent_tree):
+                    continue
+            found.append(parent)
+            parents.extend(older)
     except HTTPError as error:
         if error.code != 404:
             raise
@@ -299,7 +321,7 @@ def reuse_identical_code(source, public, candidate, kind, pipeline_sha, recipien
     latest = latest_statuses(source, candidate.source_sha).get(context)
     if latest and latest.get("state") != "success" and not SNAPSHOT.fullmatch(latest.get("description", "")):
         return None
-    for sha in identical_ancestors(source, candidate.source_sha):
+    for sha in identical_ancestors(source, candidate.source_sha, kind):
         previous = latest_statuses(source, sha, final_only=True).get(context)
         matched = STATUS_KEY.fullmatch((previous or {}).get("description", ""))
         verified = verified_pass(source, public, replace(candidate, source_sha=sha, source_ref=sha),
@@ -600,6 +622,12 @@ def checkout():
             control = worker / "control"
             fetch_commit(source.repository, candidate.control_sha, control, credentials,
                          root / "evidence/checkout.log", source.token)
+        if kind == "full":
+            for checkout_root in {worker / "source", control}:
+                for name in NON_NATIVE:
+                    path = checkout_root / name
+                    if not path.is_symlink() and path.is_dir():
+                        shutil.rmtree(path)
         write_json(root / "execution.json", dict(source=str(worker / "source"), control=str(control)))
     finally:
         shutil.rmtree(credentials, ignore_errors=True)
