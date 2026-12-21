@@ -658,6 +658,34 @@ class EncryptionTests(unittest.TestCase):
         (self.evidence / "receipt.json").write_text(json.dumps(dict(source_sha="a" * 40, status="passed")))
         (self.evidence / "execution.log").write_text("private source and detailed test output")
 
+    def test_cache_identity_reads_git_tree_and_tracks_nested_locks(self):
+        source = self.root / "worker/source"
+        source.mkdir(parents=True)
+        (source / "scripts").mkdir()
+        ci.write_json(source / "scripts/ci-config.json", {"xcode": "27.0"})
+        ci.write_json(self.root / "execution.json", {"control": str(source)})
+        lock = source / "nested folder/Package.resolved"
+        lock.parent.mkdir()
+        git = ["git", "-C", str(source), "-c", "user.name=Fixture", "-c", "user.email=test@example.org"]
+        subprocess.run(git + ["init", "-q"], check=True)
+        check_output = subprocess.check_output
+
+        def output(command):
+            if command[0].endswith("/xcodebuild"):
+                return b"Xcode 27.0"
+            return check_output(command)
+
+        def commit(path, content):
+            path.write_text(content)
+            subprocess.run(git + ["add", "."], check=True)
+            subprocess.run(git + ["commit", "-qm", "fixture"], check=True)
+            return warm.identity(self.root, b"fixture")
+
+        with patch.object(subprocess, "check_output", side_effect=output):
+            first = commit(lock, "first")
+            self.assertEqual(first, commit(source / "unrelated", "change"))
+            self.assertNotEqual(first, commit(lock, "second"))
+
     def test_cache_writes_require_a_verified_default_branch_build(self):
         env = dict(GITHUB_REF="refs/heads/main", GITHUB_RUN_ID="17", GITHUB_RUN_ATTEMPT="1",
                    CI_SOURCE_REPOSITORY=SOURCE, CI_SOURCE_DEFAULT_REF="development", CI_SOURCE_TOKEN="fixture",
