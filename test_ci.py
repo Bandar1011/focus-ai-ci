@@ -18,6 +18,7 @@ from urllib.error import HTTPError
 
 import ci
 import isolation
+import warm
 
 SOURCE = "owner/private"
 PUBLIC = "owner/ci"
@@ -657,6 +658,38 @@ class EncryptionTests(unittest.TestCase):
         (self.evidence / "receipt.json").write_text(json.dumps(dict(source_sha="a" * 40, status="passed")))
         (self.evidence / "execution.log").write_text("private source and detailed test output")
 
+    def test_cache_writes_require_a_verified_default_branch_build(self):
+        env = dict(GITHUB_REF="refs/heads/main", GITHUB_RUN_ID="17", GITHUB_RUN_ATTEMPT="1",
+                   CI_SOURCE_REPOSITORY=SOURCE, CI_SOURCE_DEFAULT_REF="development", CI_SOURCE_TOKEN="fixture",
+                   NATIVE_CACHE_KEY="ab"*32, RUNNER_TEMP=str(self.root), GITHUB_OUTPUT=str(self.root/"output"))
+        work = self.root/"ci-private"
+        ci.prepare(work, "17-1")
+        (work/"worker").mkdir()
+        (work/"evidence/worker").mkdir()
+        (work/"evidence/worker/dependencies.tar").write_bytes(b"fixture")
+        for source, control, status, allowed in (("a","a","passed",True), ("b","a","passed",False),
+                                                  ("b","b","passed",False), ("a","a","failed",False)):
+            ci.write_json(work/"evidence/receipt.json", dict(kind="full", source_sha=source,
+                          control_sha=control, status=status))
+            with patch.object(warm,"identity",return_value="tag"), patch.object(ci.GitHub,"api",return_value=dict(object=dict(sha="a"))), patch.object(warm,"transform") as transform:
+                for operation in ("prepare", "save"):
+                    with patch.dict(os.environ,env):
+                        warm.main(operation)
+                self.assertEqual(transform.called, allowed)
+
+    if sys.platform == "darwin":
+        def test_macos_dependency_archive_is_bound_to_its_inputs(self):
+            source, encrypted, restored = [self.root/name for name in ("source", "encrypted", "restored")]
+            source.write_bytes(b"private dependency fixture")
+            key = os.urandom(32)
+            warm.transform(key, "first", "encrypt", source, encrypted)
+            self.assertNotIn(source.read_bytes(), encrypted.read_bytes())
+            with self.assertRaises(subprocess.CalledProcessError):
+                warm.transform(key, "second", "decrypt", encrypted, restored)
+            self.assertFalse(restored.exists())
+            warm.transform(key, "first", "decrypt", encrypted, restored)
+            self.assertEqual(source.read_bytes(), restored.read_bytes())
+
     def test_actual_age_round_trip_keeps_only_ciphertext_in_publish_directory(self):
         age = os.environ.get("PUBLIC_CI_AGE") or shutil.which("age")
         self.assertTrue(age, "Install the pinned tools before running encryption tests.")
@@ -664,6 +697,8 @@ class EncryptionTests(unittest.TestCase):
         identity = self.root / "identity.agekey"
         subprocess.run([keygen, "-o", str(identity)], check=True, capture_output=True)
         recipient = subprocess.check_output([keygen, "-y", str(identity)], text=True).strip()
+        (self.evidence / "worker").mkdir()
+        (self.evidence / "worker/dependencies.tar").write_bytes(b"cache only")
         ci.seal(self.evidence, self.destination, recipient, age)
         encrypted = self.destination.read_bytes()
         self.assertTrue(encrypted.startswith(b"age-encryption.org/v1"))
@@ -671,6 +706,7 @@ class EncryptionTests(unittest.TestCase):
         self.assertEqual(list(self.destination.parent.iterdir()), [self.destination])
         raw = subprocess.check_output([age, "--decrypt", "-i", str(identity), str(self.destination)])
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+            self.assertNotIn("evidence/worker/dependencies.tar", archive.getnames())
             self.assertEqual(archive.extractfile("evidence/execution.log").read(),
                              b"private source and detailed test output")
             self.assertEqual(json.load(archive.extractfile("evidence/receipt.json"))["status"], "passed")
