@@ -165,6 +165,30 @@ class ControllerTests(unittest.TestCase):
                              [("statuses/" + current.source_sha, "success", passed["description"], passed["target_url"])])
         self.assertFalse(public.writes)
 
+    def test_full_reuses_only_matching_native_inputs(self):
+        green = replace(CANDIDATE, control_sha=CANDIDATE.source_sha)
+        proof = key(green, "full")
+        for change, expected in (("website", "passed"), ("docs", "dispatched"),
+                                 ("tests", "dispatched"), ("new", "dispatched"),
+                                 ("truncated", "dispatched"), ("symlink", "dispatched")):
+            with self.subTest(change=change):
+                source, current, _ = self.promotion(tree="changed")
+                source.rows["commits/" + green.source_sha + "/statuses"] = [
+                    dict(status("full", "passed", green), state="success")]
+                for tree in ("changed", "other", "t"):
+                    entries = [dict(path=name, mode="040000", type="tree",
+                                    sha=tree if name == change or tree == "other" else "same")
+                               for name in ("website", "docs", "tests")]
+                    if change == "new" and tree == "changed":
+                        entries.append(dict(path="extra", mode="100644", type="blob", sha="new"))
+                    if change == "symlink" and tree == "changed":
+                        entries[0].update(mode="120000", type="blob")
+                    source.responses["git/trees/" + tree] = dict(tree=entries, truncated=change == "truncated")
+                public = self.public(run("full", request=proof))
+                public.responses[f"actions/concurrency_groups/full-{current.slot}"] = dict(group_members=[])
+                self.assertEqual(self.dispatch(source, public, kind="full", candidate=current), expected)
+                self.assertEqual(bool(public.writes), expected == "dispatched")
+
     def test_different_code_or_an_unproved_parent_is_tested(self):
         for changes in (dict(tree="conflict-resolution"), dict(proof_phase="failed")):
             with self.subTest(**changes):
