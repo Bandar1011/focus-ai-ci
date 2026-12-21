@@ -690,7 +690,8 @@ def seal(evidence, destination, recipient, age="age"):
             with tarfile.open(fileobj=process.stdin, mode="w|gz", dereference=False) as archive:
                 for path in sorted(evidence.iterdir()):
                     if path.name != "encryption.log":
-                        archive.add(path, arcname="evidence/" + path.name)
+                        archive.add(path, arcname="evidence/" + path.name,
+                                    filter=lambda item: None if item.name == "evidence/worker/dependencies.tar" else item)
             process.stdin.close()
             if process.wait(timeout=120) or partial.stat().st_size == 0:
                 raise RuntimeError("Report encryption failed.")

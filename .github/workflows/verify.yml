@@ -58,6 +58,27 @@ jobs:
           CI_SLOT: ${{ inputs.slot }}
           CI_STATUS: ${{ inputs.status }}
         run: python3 ci.py checkout
+      - name: Identify native dependencies
+        if: inputs.kind == 'full'
+        id: warm
+        env:
+          CI_SOURCE_REPOSITORY: ${{ secrets.CI_SOURCE_REPOSITORY }}
+          CI_SOURCE_TOKEN: ${{ secrets.CI_SOURCE_TOKEN }}
+          CI_SOURCE_DEFAULT_REF: development
+          NATIVE_CACHE_KEY: ${{ secrets.NATIVE_CACHE_KEY }}
+        run: python3 warm.py prepare
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.warm.outputs.key != ''
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          key: native-${{ steps.warm.outputs.key }}
+          path: ${{ runner.temp }}/dependencies.aea
+      - name: Prepare isolated dependency cache
+        if: steps.warm.outputs.key != ''
+        env:
+          NATIVE_CACHE_KEY: ${{ secrets.NATIVE_CACHE_KEY }}
+        run: python3 warm.py restore
       - name: Run verification with private output
         run: python3 ci.py execute
       - name: Encrypt all verification evidence
@@ -70,6 +91,19 @@ jobs:
           path: ${{ runner.temp }}/ci-encrypted/report.tar.age
           if-no-files-found: error
           retention-days: 14
+      - name: Encrypt trusted native dependencies
+        if: success() && steps.warm.outputs.key != ''
+        id: encrypted
+        env:
+          NATIVE_CACHE_KEY: ${{ secrets.NATIVE_CACHE_KEY }}
+        run: python3 warm.py save
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.encrypted.outputs.ready == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          key: native-${{ steps.warm.outputs.key }}
+          path: ${{ runner.temp }}/dependencies.aea
       - name: Remove owned private files
         if: always()
         run: python3 ci.py cleanup
