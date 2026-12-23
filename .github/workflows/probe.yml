@@ -1,0 +1,43 @@
+name: Simulator load probe
+on:
+  push:
+    branches: [ci/full-1019-opus]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {variant: stock, copy: 1}
+          - {variant: stock, copy: 2}
+          - {variant: quiet, copy: 1}
+          - {variant: quiet, copy: 2}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - name: Sample
+        run: |
+          sample() { echo "== $1 t=$SECONDS $(sysctl -n vm.loadavg) swap: $(sysctl -n vm.swapusage) procs: $(ps -ax | wc -l)"; vm_stat | grep -E 'free|occupied|Swapouts|Pageouts' | tr -s ' ' | tr '\n' ';'; echo; }
+          top5() { ps -Aceo pcpu,rss,comm -r | head -14; echo '-- rss'; ps -Aceo pcpu,rss,comm -m | head -14; }
+          sysctl hw.memsize hw.ncpu; csrutil status; df -h / | tail -1; mdutil -a -s
+          sample start; top5
+          if [ "$VARIANT" = quiet ]; then
+            sudo mdutil -a -i off || true
+            for s in com.apple.metadata.mds com.apple.spindump com.apple.ReportCrash.Root com.apple.tailspind com.apple.softwareupdated com.apple.backupd com.apple.triald.system; do
+              sudo launchctl bootout system/$s; echo "$s bootout=$?"; done
+            for s in com.apple.ReportCrash com.apple.Siri.agent com.apple.siriactionsd com.apple.siriinferenced com.apple.siriknowledged com.apple.assistantd com.apple.photoanalysisd com.apple.mediaanalysisd com.apple.photolibraryd com.apple.triald com.apple.suggestd com.apple.knowledge-agent com.apple.duetexpertd com.apple.intelligenceplatformd com.apple.knowledgeconstructiond; do
+              launchctl bootout gui/$UID/$s; echo "$s bootout=$?"; done
+            sample quieted
+          fi
+          udid=$(xcrun simctl create probe com.apple.CoreSimulator.SimDeviceType.iPhone-17 com.apple.CoreSimulator.SimRuntime.iOS-27-0)
+          sample created
+          xcrun simctl boot "$udid"; xcrun simctl bootstatus "$udid" -b | tail -2; sample booted
+          for i in $(seq 9); do sleep 45; sample "settle-$i"; [ $((i%3)) = 0 ] && top5; done
+          time xcrun xcdevice list --timeout 60 >/dev/null
+          sample end
+          ps -Aco comm | sort | uniq -c | sort -rn | head -25
