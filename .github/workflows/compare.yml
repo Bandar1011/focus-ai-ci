@@ -1,0 +1,30 @@
+name: Desktop service comparison
+on:
+  push:
+    branches: [ci/full-1019-opus]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        quiet: [true, false]
+        copy: [1, 2]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - run: python3 install_tools.py
+        env:
+          CI_NATIVE_TOOLS: 'true'
+      - if: matrix.quiet
+        run: python3 quiet_host.py
+      - run: python3 isolation_canary.py
+      - if: always()
+        run: grep -h "elapsed" "$RUNNER_TEMP/ci-private/evidence/canary.log"
