@@ -18,7 +18,6 @@ from urllib.error import HTTPError
 
 import ci
 import isolation
-import quiet_host
 import warm
 
 SOURCE = "owner/private"
@@ -955,21 +954,6 @@ class NativeCanaryOwnershipTests(unittest.TestCase):
                 self.assertEqual(any('test-without-building' in command for command in commands),expected_error is None)
                 self.assertIn(['xcrun','simctl','shutdown','owned-device'],commands)
                 self.assertIn(['xcrun','simctl','delete','owned-device'],commands)
-
-
-class QuietHostTests(unittest.TestCase):
-    def test_only_running_apple_desktop_agents_are_selected(self):
-        listing = "\n".join(["PID\tStatus\tLabel", "11\t0\tcom.apple.Finder", "-\t0\tcom.apple.homed",
-                             "12\t0\tcom.apple.cfprefsd.xpc.agent", "13\t0\tactions.runner.service",
-                             "14\t0\tcom.apple.CoreSimulator.CoreSimulatorService"])
-        self.assertEqual(quiet_host.desktop_agents(listing), ["com.apple.Finder"])
-
-    def test_developer_machines_are_refused_before_any_command(self):
-        with patch.dict(os.environ, dict(GITHUB_ACTIONS="false")), \
-                patch.object(quiet_host.subprocess, "run") as command:
-            with self.assertRaises(SystemExit):
-                quiet_host.main()
-        command.assert_not_called()
 
 
 class PublicToolTests(unittest.TestCase):

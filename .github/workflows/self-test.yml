@@ -43,10 +43,6 @@ jobs:
         env:
           CI_NATIVE_TOOLS: ${{ runner.os == 'macOS' }}
         run: python3 install_tools.py
-      - name: Free memory for the Simulator
-        if: runner.os == 'macOS'
-        timeout-minutes: 3
-        run: python3 quiet_host.py
       - name: Verify isolation using public fixtures only
         run: python3 isolation_canary.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
