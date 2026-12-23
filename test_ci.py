@@ -327,6 +327,44 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(ci.finish(source, self.public(), run(), RECIPIENT), "superseded")
             self.assertFalse(source.writes)
 
+    def test_retry_only_current_first_full_hosted_failures(self):
+        missing = dict(id=99, name="verify", labels=["xcode-27"], conclusion="cancelled", runner_name="", steps=[])
+        executing = dict(name="Run verification with private output", status="in_progress", conclusion=None)
+        lost = dict(missing, conclusion="failure", runner_name="GitHub Actions", steps=[executing])
+        acquisition = "The job was not acquired by Runner of type hosted even after multiple attempts"
+        disconnect = "The hosted runner lost communication with the server. Additional details."
+        for job, message, attempt, current, retry in [
+                (missing, acquisition, 1, True, True),
+                (lost, disconnect, 1, True, True),
+                (missing, acquisition, 2, True, False),
+                (missing, acquisition, 1, False, False),
+                (missing, "Cancelled by user", 1, True, False),
+                (dict(missing, labels=["ubuntu-24.04"]), acquisition, 1, True, False),
+                (dict(lost, steps=[dict(executing, status="completed", conclusion="failure")]),
+                 disconnect, 1, True, False),
+                (lost, "The job has exceeded the maximum execution time", 1, True, False)]:
+            source = self.source([status("full")], nodes={NODE: node("full")})
+            worker = run("full", conclusion="failure", run_attempt=attempt)
+            public = self.public(worker, artifact=False)
+            public.rows["actions/runs/17/attempts/1/jobs"] = [job]
+            checks = FakeAPI(PUBLIC, rows={"check-runs/99/annotations": [
+                dict(annotation_level="failure", message=message)]})
+            with (self.subTest(job=job, message=message, attempt=attempt, current=current),
+                    patch.dict(os.environ, CI_CHECKS_TOKEN="read-only"),
+                    patch.object(ci, "GitHub", return_value=checks),
+                    patch.object(ci, "current_candidate", return_value=CANDIDATE if current else None)):
+                result = ci.finish(source, public, worker, RECIPIENT, completion=True)
+                self.assertEqual(result, "retrying" if retry else "failed")
+                self.assertEqual(public.writes, [("actions/runs/17/rerun", None)] if retry else [])
+                self.assertEqual(len(source.writes), 0 if retry else 1)
+
+    def test_rejected_recovery_publishes_failure(self):
+        source = self.source([status("full")], nodes={NODE: node("full")})
+        worker = run("full", conclusion="failure")
+        with patch.object(ci, "retry_hosted_failure", side_effect=HTTPError("", 403, "denied", {}, None)):
+            self.assertEqual(ci.finish(source, self.public(), worker, RECIPIENT, completion=True), "failed")
+        self.assertEqual(source.writes[-1][1]["state"], "failure")
+
     def test_success_requires_whole_run_and_current_attempt_nonexpired_ciphertext(self):
         for artifact, conclusion, attempt, expected in [(True,"success",1,"passed"),
                 (False,"success",1,"incomplete"),(True,"failure",1,"failed"),
@@ -714,6 +752,22 @@ class EncryptionTests(unittest.TestCase):
             second = commit(lock, "second")
             self.assertNotEqual(first, second)
             self.assertNotEqual(second, commit(root_lock, "two"))
+
+    def test_release_download_before_native_build(self):
+        work = self.root / "ci-private"
+        ci.prepare(work, "17-1")
+        (work / "worker").mkdir()
+        ci.write_json(work / "evidence/receipt.json", dict(kind="full"))
+        ci.write_json(work / "cache.json", dict(tag="fixture", writer=True))
+        blob = self.root / "dependencies.aea"
+        blob.write_bytes(b"encrypted")
+        with (patch.dict(os.environ, GITHUB_REF="refs/heads/main", GITHUB_RUN_ID="17",
+                        GITHUB_RUN_ATTEMPT="1", NATIVE_CACHE_KEY="ab"*32, RUNNER_TEMP=str(self.root)),
+                patch.object(warm, "transform") as transform):
+            warm.main("restore")
+            transform.assert_called_once_with(bytes.fromhex("ab"*32), "fixture", "decrypt",
+                                              blob, work / "worker/dependencies.tar")
+        self.assertFalse(blob.exists())
 
     def test_cache_writes_require_a_verified_default_branch_build(self):
         env = dict(GITHUB_REF="refs/heads/main", GITHUB_RUN_ID="17", GITHUB_RUN_ATTEMPT="1",

@@ -46,6 +46,7 @@ jobs:
           python-version: '3.12'
       - name: Install verified public tools
         env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
           CI_NATIVE_TOOLS: ${{ inputs.kind == 'full' }}
         run: python3 install_tools.py
       - name: Fetch immutable private inputs
@@ -90,6 +91,7 @@ jobs:
           name: report-${{ inputs.kind }}-${{ inputs.request }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ci-encrypted/report.tar.age
           if-no-files-found: error
+          compression-level: 0
           retention-days: 14
       - name: Encrypt trusted native dependencies
         if: success() && steps.warm.outputs.key != ''

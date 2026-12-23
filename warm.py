@@ -61,7 +61,11 @@ def main(operation):
     info = json.loads(meta.read_text())
     if operation == "restore":
         if blob.is_file():
-            transform(secret, info["tag"], "decrypt", blob, root / "worker/dependencies.tar")
+            try:
+                transform(secret, info["tag"], "decrypt", blob, root / "worker/dependencies.tar")
+            finally:
+                # Release the encrypted download before extraction and the native build.
+                blob.unlink(missing_ok=True)
         elif info["writer"]:
             (root / "worker/save-dependencies").touch()
     elif operation == "save" and info["writer"] and receipt["status"] == "passed":

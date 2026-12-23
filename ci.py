@@ -18,7 +18,7 @@ import tarfile
 import traceback
 from isolation import PrivateUser, run_private
 from urllib.parse import quote, urlencode, urlparse
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
@@ -173,7 +173,38 @@ def publish(source, candidate, kind, key, phase, state, target_url, previous):
     return source.api("POST", "statuses/" + candidate.source_sha, value)
 
 
-def finish(source, public, run, recipient):
+def retry_hosted_failure(source, public, run, candidate):
+    # Only the completion callback can retry. Re-run the same immutable inputs
+    # so the attempt counter bounds recovery and the report stays attempt-specific.
+    path = f"actions/runs/{run['id']}"
+    jobs = list(public.pages(path + "/attempts/1/jobs", "jobs"))
+    if len(jobs) != 1:
+        return False
+    job = jobs[0]
+    if job["name"] != "verify" or job["labels"] != ["xcode-27"]:
+        return False
+    steps = job["steps"]
+    if job["conclusion"] == "cancelled" and not job["runner_name"] and not steps:
+        reason = "The job was not acquired by Runner of type hosted"
+    elif (job["conclusion"] == "failure" and job["runner_name"]
+          and any(step["name"] == "Run verification with private output"
+                  and step["status"] == "in_progress" for step in steps)
+          and not any(step["conclusion"] in {"failure", "timed_out", "cancelled"} for step in steps)):
+        reason = "The hosted runner lost communication with the server."
+    else:
+        return False
+    checks = GitHub(public.repository, os.environ["CI_CHECKS_TOKEN"])
+    annotations = checks.pages(f"check-runs/{job['id']}/annotations")
+    if not any(note["annotation_level"] == "failure" and note["message"].startswith(reason)
+               for note in annotations):
+        return False
+    if current_candidate(source, candidate.slot) != candidate:
+        return False
+    public.api("POST", path + "/rerun")
+    return True
+
+
+def finish(source, public, run, recipient, *, completion=False):
     title = TITLE.fullmatch(run.get("display_title", ""))
     if not title or not trusted_run(run, public.repository, run.get("head_sha"), title[3], title[1]):
         raise ValueError("Completion is not a trusted main-branch verification run.")
@@ -203,6 +234,14 @@ def finish(source, public, run, recipient):
     if run.get("conclusion") == "success" and (confirmed or report_available(public, run, kind, key)):
         phase, state = "passed", "success"
     elif run.get("conclusion") == "failure":
+        if (completion and kind == "full" and run.get("run_attempt") == 1
+                and matched[3] == "queued" and worker_status.get("state") == "pending"):
+            try:
+                if retry_hosted_failure(source, public, run, candidate):
+                    return "retrying"
+            except (URLError, OSError, KeyError, ValueError, RuntimeError):
+                # An unavailable retry must not leave a failed request pending.
+                print("Hosted recovery unavailable. Reconciling the failed attempt.")
         phase, state = "failed", "failure"
     else:
         phase, state = "incomplete", "error"
@@ -467,7 +506,7 @@ def controller():
     if run_id:
         if not run_id.isdecimal():
             raise ValueError("Invalid completed worker identity.")
-        result = finish(source, public, public.api("GET", "actions/runs/" + run_id), recipient)
+        result = finish(source, public, public.api("GET", "actions/runs/" + run_id), recipient, completion=True)
         # GitHub retains only one pending controller per branch. A completion
         # may replace a pending push, so converge the surviving actor on the
         # current Quick head. Unchanged failures never trigger another worker.
