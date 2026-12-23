@@ -173,6 +173,49 @@ def publish(source, candidate, kind, key, phase, state, target_url, previous):
     return source.api("POST", "statuses/" + candidate.source_sha, value)
 
 
+# Attempts allowed per cause. An unassigned job ends after 15 minutes without using a runner;
+# a lost runner can use a whole job, so it gets only one more.
+RETRY_LIMITS = {"unassigned": 4, "lost": 2}
+
+
+def runner_failure(public, run):
+    """Why GitHub ended this run without a verdict, or None when a check may have failed."""
+    if run.get("conclusion") != "failure":
+        return None
+    causes = set()
+    for job in public.pages(f"actions/runs/{run['id']}/jobs", "jobs"):
+        if job["conclusion"] in {"success", "skipped"}:
+            continue
+        steps = job.get("steps") or []
+        if job["conclusion"] == "cancelled" and not job.get("runner_name") and not steps:
+            causes.add("unassigned")
+        elif (job["conclusion"] == "failure" and any(step["status"] != "completed" for step in steps)
+                and all(step["conclusion"] in {"success", "skipped", None} for step in steps)):
+            causes.add("lost")
+        else:
+            return None
+    return "lost" if "lost" in causes else "unassigned" if causes else None
+
+
+def retry_lost_runner(public, run, kind, slot):
+    """Rerun only the jobs GitHub never ran to a verdict. A failed check is never retried."""
+    cause = runner_failure(public, run)
+    if not cause or run.get("run_attempt", 1) >= RETRY_LIMITS[cause]:
+        return False
+    try:
+        # Rerunning joins the branch group and would cancel a newer active worker.
+        if public.api("GET", f"actions/concurrency_groups/{kind}-{slot}")["group_members"]:
+            return False
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+    try:
+        public.api("POST", f"actions/runs/{run['id']}/rerun-failed-jobs")
+    except HTTPError:
+        return False
+    return True
+
+
 def finish(source, public, run, recipient):
     title = TITLE.fullmatch(run.get("display_title", ""))
     if not title or not trusted_run(run, public.repository, run.get("head_sha"), title[3], title[1]):
@@ -199,6 +242,9 @@ def finish(source, public, run, recipient):
         return "superseded"
     if run["status"] != "completed":
         return "active"
+    if retry_lost_runner(public, run, kind, slot):
+        publish(source, candidate, kind, key, "queued", "pending", run["html_url"], previous)
+        return "retried"
     confirmed = matched[3] == "passed" and worker_status.get("state") == "success"
     if run.get("conclusion") == "success" and (confirmed or report_available(public, run, kind, key)):
         phase, state = "passed", "success"

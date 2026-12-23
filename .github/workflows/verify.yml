@@ -48,6 +48,12 @@ jobs:
         env:
           CI_NATIVE_TOOLS: ${{ inputs.kind == 'full' }}
         run: python3 install_tools.py
+      - name: Free memory for the Simulator
+        if: inputs.kind == 'full'
+        # Best effort: verification stays authoritative either way.
+        continue-on-error: true
+        timeout-minutes: 3
+        run: python3 quiet_host.py
       - name: Fetch immutable private inputs
         env:
           CI_SOURCE_REPOSITORY: ${{ secrets.CI_SOURCE_REPOSITORY }}
