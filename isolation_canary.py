@@ -15,11 +15,11 @@ import json, os, pathlib, platform, subprocess, time
 root = pathlib.Path.cwd()
 developer = '/Applications/Xcode_27.0.app/Contents/Developer'
 os.environ['DEVELOPER_DIR'] = developer
-def run(phase, *args):
+def run(phase, *args, timeout=None):
     started = time.monotonic()
     print('native-canary phase='+phase+' starting', flush=True)
     try:
-        subprocess.run(args, check=True)
+        subprocess.run(args, check=True, timeout=timeout)
     finally:
         print('native-canary phase='+phase+' elapsed='+str(round(time.monotonic()-started, 3)), flush=True)
 inventory = json.loads(subprocess.check_output(['xcrun','simctl','list','devices','available','--json']))['devices']
@@ -28,6 +28,7 @@ assert devices and all(d['state'] == 'Shutdown' for d in devices)
 device = subprocess.check_output(['xcrun','simctl','create','CI Native Canary',
     'com.apple.CoreSimulator.SimDeviceType.iPhone-17',
     'com.apple.CoreSimulator.SimRuntime.iOS-27-0'], text=True).strip()
+booted = False
 try:
     run('generate','xcodegen','generate')
     command = ['xcodebuild','-project','Canary.xcodeproj','-scheme','Canary','-configuration','Debug',
@@ -37,6 +38,7 @@ try:
     command += ['ARCHS='+platform.machine(), 'ONLY_ACTIVE_ARCH=YES']
     run('build',*command, 'build-for-testing')
     run('boot-start','xcrun','simctl','boot',device)
+    booted = True
     run('boot-ready','xcrun','simctl','bootstatus',device,'-b')
     command[command.index('-destination')+1] = 'platform=iOS Simulator,id='+device
     command += ['test-without-building']
@@ -52,10 +54,9 @@ try:
     run('tests',*command)
     print('native-canary uid-checks=passed', flush=True)
 finally:
-    state = json.loads(subprocess.check_output(['xcrun','simctl','list','devices','--json']))['devices']
-    current = next(d for group in state.values() for d in group if d['udid']==device)
-    if current['state'] != 'Shutdown': run('shutdown','xcrun','simctl','shutdown',device)
-    run('delete','xcrun','simctl','delete',device)
+    # We created and booted this device. Listing every device here can hang after XCTest.
+    if booted: run('shutdown','xcrun','simctl','shutdown',device,timeout=60)
+    run('delete','xcrun','simctl','delete',device,timeout=60)
 print('native-uid-canary-ok')
 '''
 

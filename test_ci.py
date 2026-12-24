@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 
 import ci
@@ -660,8 +660,11 @@ class ExecutionTests(unittest.TestCase):
         expired = subprocess.TimeoutExpired(["worker"], 3000)
         for remaining in ("", "99 2485 R"):
             worker, term, kill = Mock(pid=2485), Mock(), Mock()
+            events = Mock()
+            events.attach_mock(worker.wait, "worker_wait")
+            events.attach_mock(kill.wait, "kill_wait")
             worker.wait.side_effect = [expired, 0]
-            kill.wait.side_effect = subprocess.TimeoutExpired(["sudo"], 30)
+            kill.wait.side_effect = [subprocess.TimeoutExpired(["sudo"], 30), 0]
             probes = [subprocess.TimeoutExpired(["ps"], 5), "", remaining]
             with self.subTest(remaining=remaining), \
                     patch.object(subprocess, "Popen", side_effect=[worker, term, kill]) as start, \
@@ -673,7 +676,8 @@ class ExecutionTests(unittest.TestCase):
                     self.assertIs(raised.exception, expired)
                 self.assertEqual([call.args[0] for call in start.call_args_list[1:]],
                                  [["sudo", "-n", "/bin/kill", sig, "--", "-2485"] for sig in ("-TERM", "-KILL")])
-                kill.wait.assert_called_once_with(timeout=30)
+                self.assertEqual(events.mock_calls, [call.worker_wait(timeout=3000), call.kill_wait(timeout=30),
+                                                     call.kill_wait(), call.worker_wait(timeout=5)])
                 kill.kill.assert_not_called()
                 self.assertTrue(all(call.kwargs["timeout"] == 5 for call in inspect.call_args_list))
 
@@ -741,6 +745,28 @@ class ExecutionTests(unittest.TestCase):
                         worker.close()
                 self.assertTrue(killed)
                 self.assertEqual(any("collect" in command for command in commands), confirmed)
+
+    def test_kill_retries_a_stalled_inventory_and_drains_late_stops_before_release(self):
+        worker = object.__new__(isolation.PrivateUser)
+        worker.home, worker.destination = self.root / "worker", self.root / "evidence"
+        worker.uid, worker.username = 60001, "ciworker"
+        worker.original_uid, worker.original_gid = 501, 20
+        worker.created, worker.moved, worker.macos = True, True, False
+        worker.logs = {"isolation.log": io.BytesIO()}
+        term, kill = Mock(), Mock()
+        term.wait.side_effect = [subprocess.TimeoutExpired(["sudo"], 60), 0]
+        events = Mock()
+        events.attach_mock(term.wait, "term")
+        events.attach_mock(kill.wait, "kill")
+        inventories = [subprocess.TimeoutExpired(["ps"], 10), [9], [], []]
+        with patch.object(worker, "active", side_effect=inventories), \
+             patch.object(subprocess, "Popen", side_effect=[term, kill, kill, kill]), \
+             patch.object(subprocess, "run") as release:
+            release.side_effect = lambda cmd, **kwargs: events.release(cmd[2])
+            worker.close()
+        self.assertEqual(events.mock_calls[:5], [call.term(timeout=60), call.kill(timeout=60),
+                         call.kill(timeout=60), call.kill(timeout=60), call.term()])
+        self.assertEqual(events.mock_calls[5:], [call.release(sys.executable), call.release("userdel"), call.release("rm")])
 
     def test_cleanup_removes_owned_source_evidence_and_cache_but_preserves_ciphertext(self):
         root = self.root / "ci-private"
@@ -950,20 +976,26 @@ class EvidenceBoundaryTests(unittest.TestCase):
 class NativeCanaryOwnershipTests(unittest.TestCase):
     def test_driver_and_service_must_match_the_reserved_worker_before_tests_start(self):
         import isolation_canary
-        for driver_uid, service_uid, expected_error in ((60001,60001,None),
+        for driver_uid, service_uid, expected_error in ((60001,60001,None), (60001,60001,'shutdown'),
                 (501,60001,'Native driver UID'),(60001,501,'Worker-owned CoreSimulatorService')):
-            with self.subTest(driver_uid=driver_uid,service_uid=service_uid):
+            with self.subTest(driver_uid=driver_uid,service_uid=service_uid,error=expected_error):
                 def output(command, **kwargs):
                     if command[:2]==['ps','-ww']:
                         return f'{service_uid} 123 /framework/CoreSimulatorService\n'
                     if command[:3]==['xcrun','simctl','create']:return 'owned-device'
                     if command[:4]==['xcrun','simctl','list','devices']:
-                        state='Shutdown' if 'available' in command else 'Booted'
+                        self.assertIn('available', command, "Do not list every device again during teardown")
                         return json.dumps({'devices':{'com.apple.CoreSimulator.SimRuntime.iOS-27-0':
-                            [{'udid':'owned-device','state':state}]}})
+                            [{'udid':'owned-device','state':'Shutdown'}]}})
                     raise AssertionError(command)
                 commands=[]
-                def run(command, **kwargs): commands.append(list(command))
+                def run(command, **kwargs):
+                    commands.append(list(command))
+                    if command[:2] == ("xcrun", "simctl") and command[2] in ("shutdown", "delete"):
+                        self.assertEqual(kwargs["timeout"], 60)
+                        self.assertTrue(kwargs["check"])
+                        if command[2] == expected_error:
+                            raise subprocess.TimeoutExpired(command, 60)
                 with patch.dict(os.environ), patch.object(os,'getuid',return_value=driver_uid), \
                      patch.object(os,'geteuid',return_value=driver_uid), \
                      patch.object(subprocess,'check_output',side_effect=output), \
@@ -971,12 +1003,14 @@ class NativeCanaryOwnershipTests(unittest.TestCase):
                      patch.object(subprocess,'Popen',side_effect=AssertionError('Process sampling is not ownership proof')), \
                      contextlib.redirect_stdout(io.StringIO()):
                     program=compile(isolation_canary.NATIVE.replace('__EXPECTED_UID__','60001'),'native-canary','exec')
-                    if expected_error:
+                    if expected_error == 'shutdown':
+                        with self.assertRaises(subprocess.TimeoutExpired):exec(program,{})
+                    elif expected_error:
                         with self.assertRaisesRegex(AssertionError,expected_error):exec(program,{})
                     else:exec(program,{})
-                self.assertEqual(any('test-without-building' in command for command in commands),expected_error is None)
+                self.assertEqual(any('test-without-building' in command for command in commands),driver_uid == service_uid == 60001)
                 self.assertIn(['xcrun','simctl','shutdown','owned-device'],commands)
-                self.assertIn(['xcrun','simctl','delete','owned-device'],commands)
+                self.assertEqual(['xcrun','simctl','delete','owned-device'] in commands,expected_error != 'shutdown')
 
 
 class PublicToolTests(unittest.TestCase):
