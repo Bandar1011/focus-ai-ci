@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 import platform
 import pwd
@@ -95,9 +95,25 @@ def collect_evidence(home, destination, source_uid, target_uid, target_gid):
 
 
 def active_group(group):
-    rows = subprocess.check_output(["ps", "-axo", "pid=,pgid=,stat="], text=True)
+    rows = subprocess.check_output(["ps", "-axo", "pid=,pgid=,stat="], text=True, timeout=5)
     return [int(parts[0]) for row in rows.splitlines() if len(parts := row.split()) == 3
             and int(parts[1]) == group and not parts[2].startswith("Z")]
+
+
+def sudo_stop(arguments, output, timeout, stops):
+    # subprocess.run(timeout=...) tries to kill sudo as the runner on expiry,
+    # which can block or raise EPERM. Only use this for stop requests whose
+    # effects we independently verify before collecting any worker files.
+    helper = subprocess.Popen(["sudo", "-n", *arguments], stdin=subprocess.DEVNULL,
+                              stdout=output, stderr=subprocess.STDOUT)
+    try:
+        helper.wait(timeout=timeout)
+    except BaseException:
+        # Escalate now, but keep the group leader or account reserved until
+        # this helper can no longer signal a recycled numeric ID.
+        stops.callback(helper.wait)
+        raise
+    return helper
 
 
 def run_private(command, cwd, log, env, timeout, privileged=False):
@@ -107,22 +123,28 @@ def run_private(command, cwd, log, env, timeout, privileged=False):
         try:
             result = child.wait(timeout=timeout)
         except BaseException:
-            for sig, grace in [(signal.SIGTERM, 0.5), (signal.SIGKILL, 2)]:
-                if privileged:
+            with ExitStack() as stops:
+                for sig, grace in [(signal.SIGTERM, 0.5), (signal.SIGKILL, 2)]:
+                    if privileged:
+                        try:
+                            sudo_stop(["/bin/kill", "-" + sig.name[3:], "--", "-" + str(child.pid)], output, 30, stops)
+                        except (subprocess.TimeoutExpired, PermissionError):
+                            pass  # The group check below decides whether it stopped.
+                    else:
+                        try:
+                            os.killpg(child.pid, sig)
+                        except ProcessLookupError:
+                            pass
+                    deadline = time.monotonic() + grace
                     try:
-                        subprocess.run(["sudo", "-n", "/bin/kill", "-" + signal.Signals(sig).name[3:],
-                                        "--", "-" + str(child.pid)], stdout=output,
-                                       stderr=subprocess.STDOUT, check=False, timeout=30)
+                        while active_group(child.pid):
+                            if time.monotonic() >= deadline:
+                                break
+                            time.sleep(0.05)
+                        else:
+                            break
                     except subprocess.TimeoutExpired:
-                        pass  # The group check below decides whether it stopped.
-                else:
-                    try:
-                        os.killpg(child.pid, sig)
-                    except ProcessLookupError:
-                        pass
-                deadline = time.monotonic() + grace
-                while active_group(child.pid) and time.monotonic() < deadline:
-                    time.sleep(0.05)
+                        pass  # Still send KILL if the first inventory stalled.
             child.wait(timeout=5)
             if active_group(child.pid):
                 raise CleanupError("Owned command group remains active.")
@@ -147,8 +169,10 @@ class PrivateUser:
         self.created = False
         self.moved = False
 
-    def sudo(self, *arguments, check=True, timeout=60):
-        return subprocess.run(["sudo", "-n", *map(str, arguments)], check=check,
+    def sudo(self, *arguments, stops=None, timeout=60):
+        if stops is not None:
+            return sudo_stop(arguments, self.logs["isolation.log"], timeout, stops)
+        return subprocess.run(["sudo", "-n", *map(str, arguments)], check=True,
                               stdout=self.logs["isolation.log"], stderr=subprocess.STDOUT,
                               stdin=subprocess.DEVNULL, timeout=timeout)
 
@@ -231,7 +255,7 @@ class PrivateUser:
                  self.original, "isolation.log", env, 30)
 
     def active(self):
-        rows = subprocess.check_output(["ps", "-axo", "uid=,pid=,stat="], text=True)
+        rows = subprocess.check_output(["ps", "-axo", "uid=,pid=,stat="], text=True, timeout=10)
         return [int(parts[1]) for row in rows.splitlines() if len(parts := row.split()) == 3
                 and int(parts[0]) == self.uid and not parts[2].startswith("Z")]
 
@@ -246,32 +270,38 @@ class PrivateUser:
                     and "read-only" in options.removesuffix(")").split(", ")):
                 self.sudo("/usr/sbin/diskutil", "unmount", mount)
 
-    def stop_services(self):
+    def stop_services(self, stops):
         if not self.macos:
             return True
         try:
-            stopped = self.sudo("launchctl", "bootout", "user/" + str(self.uid), check=False)
-        except subprocess.TimeoutExpired:
+            stopped = self.sudo("launchctl", "bootout", "user/" + str(self.uid), stops=stops)
+        except (subprocess.TimeoutExpired, PermissionError):
             return False
         return stopped.returncode in {0, 113}
 
     def close(self):
         try:
             if self.created:
-                stopped = self.stop_services()
-                # Stopping the account's Simulator is what lets an overloaded runner recover, so
-                # a stalled launchctl must not prevent it or the evidence collection after it.
-                for sig, grace in [("-TERM", 1), ("-KILL", 60)]:
-                    deadline = time.monotonic() + grace
-                    while True:
-                        self.sudo("pkill", sig, "-U", str(self.uid), check=False)
-                        time.sleep(0.05)
-                        if not self.active() or time.monotonic() >= deadline:
-                            break
+                with ExitStack() as stops:
+                    stopped = self.stop_services(stops)
+                    # Stop the worker's Simulator even if launchctl is stalled.
+                    for sig, grace in [("-TERM", 1), ("-KILL", 60)]:
+                        deadline = time.monotonic() + grace
+                        while time.monotonic() < deadline:
+                            try:
+                                self.sudo("pkill", sig, "-U", str(self.uid), stops=stops)
+                            except (subprocess.TimeoutExpired, PermissionError):
+                                break
+                            time.sleep(0.05)
+                            try:
+                                if not self.active():
+                                    break
+                            except subprocess.TimeoutExpired:
+                                continue  # A stalled inventory consumes only its share of the grace period.
+                    if not stopped and not self.stop_services(stops):
+                        raise CleanupError("Private user service shutdown is unconfirmed.")
                 if self.active():
                     raise CleanupError("Private user processes remain; retain its workspace.")
-                if not stopped and not self.stop_services():
-                    raise CleanupError("Private user service shutdown is unconfirmed.")
                 try:
                     if self.moved:
                         self.sudo(sys.executable, Path(__file__).resolve(), "collect", self.home,
