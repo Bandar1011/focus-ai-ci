@@ -661,12 +661,23 @@ class ExecutionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"GitHub-hosted"):
                 isolation.PrivateUser(self.root,["isolation.log"])
 
+    def test_root_command_that_cannot_be_killed_still_times_out(self):
+        fake = self.root / "sudo"
+        fake.write_text("#!/bin/sh\nexec sleep 2\n")
+        fake.chmod(0o755)
+        started = time.monotonic()
+        with patch.dict(os.environ, dict(PATH=str(self.root) + ":" + os.environ["PATH"])), \
+                patch.object(subprocess.Popen, "kill", side_effect=PermissionError), \
+                self.assertRaises(subprocess.TimeoutExpired):
+            isolation.try_sudo(["true"], subprocess.DEVNULL, 0.2)
+        self.assertLess(time.monotonic() - started, 1.5)
+
     def test_macos_cleanup_unmounts_only_the_worker_read_only_metal_volume(self):
         worker = object.__new__(isolation.PrivateUser)
         worker.home = self.root / "worker"
         worker.uid, worker.username = 60001, "ciworker"
         worker.created, worker.moved, worker.macos = True, False, True
-        worker.logs = {}
+        worker.logs = {"isolation.log": io.StringIO()}
         suffix = Path("Library/Developer/DVTDownloads/MetalToolchain/mounts")
         owned = worker.home / suffix / ("a" * 40)
         writable = worker.home / suffix / ("b" * 40)
@@ -680,6 +691,7 @@ class ExecutionTests(unittest.TestCase):
         ])
         with patch.object(worker, "active", return_value=[]), \
                 patch.object(worker, "sudo", return_value=subprocess.CompletedProcess([], 0)) as sudo, \
+                patch.object(isolation, "try_sudo", return_value=0), \
                 patch.object(isolation.subprocess, "check_output", return_value=listing):
             worker.close()
         affected = [command.args for command in sudo.call_args_list
@@ -695,20 +707,20 @@ class ExecutionTests(unittest.TestCase):
         worker.uid, worker.username = 60001, "ciworker"
         worker.original_uid, worker.original_gid = 501, 20
         worker.created, worker.moved, worker.macos = True, True, True
-        worker.logs = {}
         for later, confirmed in [(0, True), (5, False)]:
-            worker.created = True
+            worker.created, worker.logs = True, {"isolation.log": io.StringIO()}
             commands, killed = [], []
             def sudo(*arguments, **_):
                 commands.append(arguments)
                 if arguments[0] == "pkill" and arguments[1] == "-KILL":
                     killed.append(True)
-                if arguments[0] == "launchctl":
-                    if not killed:
-                        raise subprocess.TimeoutExpired(arguments, 60)
-                    return subprocess.CompletedProcess([], later)
                 return subprocess.CompletedProcess([], 0)
+            def bootout(arguments, _output, timeout):
+                if not killed:
+                    raise subprocess.TimeoutExpired(arguments, timeout)
+                return later
             with self.subTest(confirmed=confirmed), patch.object(worker, "sudo", side_effect=sudo), \
+                    patch.object(isolation, "try_sudo", side_effect=bootout), \
                     patch.object(worker, "active", side_effect=lambda: [] if killed else [9]), \
                     patch.object(worker, "unmount_metal_toolchain"):
                 if confirmed:

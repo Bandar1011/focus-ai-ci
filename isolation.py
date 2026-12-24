@@ -100,6 +100,13 @@ def active_group(group):
             and int(parts[1]) == group and not parts[2].startswith("Z")]
 
 
+def try_sudo(arguments, output, timeout):
+    """Run a root command that may stall. subprocess.run cannot kill it at its timeout: once sudo is
+    root that raises PermissionError instead, and only after waiting for the command anyway."""
+    return subprocess.Popen(["sudo", "-n", *arguments], stdin=subprocess.DEVNULL, stdout=output,
+                            stderr=subprocess.STDOUT).wait(timeout=timeout)
+
+
 def run_private(command, cwd, log, env, timeout, privileged=False):
     with log.open("ab") if isinstance(log, Path) else nullcontext(log) as output:
         child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
@@ -110,9 +117,8 @@ def run_private(command, cwd, log, env, timeout, privileged=False):
             for sig, grace in [(signal.SIGTERM, 0.5), (signal.SIGKILL, 2)]:
                 if privileged:
                     try:
-                        subprocess.run(["sudo", "-n", "/bin/kill", "-" + signal.Signals(sig).name[3:],
-                                        "--", "-" + str(child.pid)], stdout=output,
-                                       stderr=subprocess.STDOUT, check=False, timeout=30)
+                        try_sudo(["/bin/kill", "-" + signal.Signals(sig).name[3:], "--", "-" + str(child.pid)],
+                                 output, 30)
                     except subprocess.TimeoutExpired:
                         pass  # The group check below decides whether it stopped.
                 else:
@@ -250,10 +256,9 @@ class PrivateUser:
         if not self.macos:
             return True
         try:
-            stopped = self.sudo("launchctl", "bootout", "user/" + str(self.uid), check=False)
+            return try_sudo(["launchctl", "bootout", "user/" + str(self.uid)], self.logs["isolation.log"], 60) in {0, 113}
         except subprocess.TimeoutExpired:
             return False
-        return stopped.returncode in {0, 113}
 
     def close(self):
         try:
