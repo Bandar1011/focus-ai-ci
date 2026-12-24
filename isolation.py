@@ -109,9 +109,12 @@ def run_private(command, cwd, log, env, timeout, privileged=False):
         except BaseException:
             for sig, grace in [(signal.SIGTERM, 0.5), (signal.SIGKILL, 2)]:
                 if privileged:
-                    subprocess.run(["sudo", "-n", "/bin/kill", "-" + signal.Signals(sig).name[3:],
-                                    "--", "-" + str(child.pid)], stdout=output,
-                                   stderr=subprocess.STDOUT, check=False, timeout=10)
+                    try:
+                        subprocess.run(["sudo", "-n", "/bin/kill", "-" + signal.Signals(sig).name[3:],
+                                        "--", "-" + str(child.pid)], stdout=output,
+                                       stderr=subprocess.STDOUT, check=False, timeout=30)
+                    except subprocess.TimeoutExpired:
+                        pass  # The group check below decides whether it stopped.
                 else:
                     try:
                         os.killpg(child.pid, sig)
@@ -144,10 +147,10 @@ class PrivateUser:
         self.created = False
         self.moved = False
 
-    def sudo(self, *arguments, check=True):
+    def sudo(self, *arguments, check=True, timeout=60):
         return subprocess.run(["sudo", "-n", *map(str, arguments)], check=check,
                               stdout=self.logs["isolation.log"], stderr=subprocess.STDOUT,
-                              stdin=subprocess.DEVNULL, timeout=30)
+                              stdin=subprocess.DEVNULL, timeout=timeout)
 
     def __enter__(self):
         try:
@@ -243,30 +246,43 @@ class PrivateUser:
                     and "read-only" in options.removesuffix(")").split(", ")):
                 self.sudo("/usr/sbin/diskutil", "unmount", mount)
 
+    def stop_services(self):
+        if not self.macos:
+            return True
+        try:
+            stopped = self.sudo("launchctl", "bootout", "user/" + str(self.uid), check=False)
+        except subprocess.TimeoutExpired:
+            return False
+        return stopped.returncode in {0, 113}
+
     def close(self):
         try:
             if self.created:
-                if self.macos:
-                    stopped = self.sudo("launchctl", "bootout", "user/" + str(self.uid), check=False)
-                    if stopped.returncode not in {0, 113}:
-                        raise CleanupError("Private user service shutdown is unconfirmed.")
-                for sig, grace in [("-TERM", 1), ("-KILL", 3)]:
-                    self.sudo("pkill", sig, "-U", str(self.uid), check=False)
+                stopped = self.stop_services()
+                # Stopping the account's Simulator is what lets an overloaded runner recover, so
+                # a stalled launchctl must not prevent it or the evidence collection after it.
+                for sig, grace in [("-TERM", 1), ("-KILL", 60)]:
                     deadline = time.monotonic() + grace
-                    while self.active() and time.monotonic() < deadline:
+                    while True:
+                        self.sudo("pkill", sig, "-U", str(self.uid), check=False)
                         time.sleep(0.05)
+                        if not self.active() or time.monotonic() >= deadline:
+                            break
                 if self.active():
                     raise CleanupError("Private user processes remain; retain its workspace.")
+                if not stopped and not self.stop_services():
+                    raise CleanupError("Private user service shutdown is unconfirmed.")
                 try:
                     if self.moved:
                         self.sudo(sys.executable, Path(__file__).resolve(), "collect", self.home,
-                                  self.destination, str(self.uid), str(self.original_uid), str(self.original_gid))
+                                  self.destination, str(self.uid), str(self.original_uid), str(self.original_gid),
+                                  timeout=180)
                 finally:
                     self.sudo("dscl", ".", "-delete", "/Users/" + self.username) if self.macos else self.sudo("userdel", self.username)
                     self.created = False
                     if self.macos:
                         self.unmount_metal_toolchain()
-                    self.sudo("rm", "-rf", self.home)
+                    self.sudo("rm", "-rf", self.home, timeout=180)
         finally:
             for output in self.logs.values():
                 output.close()

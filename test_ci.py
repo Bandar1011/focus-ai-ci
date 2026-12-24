@@ -71,6 +71,8 @@ class FakeAPI:
             if isinstance(response, BaseException): raise response
             return response
         self.writes.append((path, value))
+        if path.endswith("/rerun-failed-jobs"):
+            return None
         if path.startswith("statuses/"):
             result = dict(value, node_id=NODE, creator=dict(login="owner"))
             self.rows.setdefault("commits/"+path.removeprefix("statuses/")+"/statuses", []).insert(0,result)
@@ -347,6 +349,52 @@ class ControllerTests(unittest.TestCase):
             source = self.source([latest])
             self.assertEqual(ci.finish(source,self.public(),run(),RECIPIENT),"superseded")
             self.assertFalse(source.writes)
+
+    def lost_runner(self, *jobs, attempt=1, members=None):
+        worker = run("full", conclusion="failure", run_attempt=attempt)
+        group = f"actions/concurrency_groups/full-{CANDIDATE.slot}"
+        inactive = HTTPError("", 404, "inactive", {}, None)
+        public = FakeAPI(PUBLIC, {"actions/runs/17": worker,
+                                  group: dict(group_members=members) if members else inactive},
+                         {"actions/runs/17/jobs": list(jobs)})
+        source = self.source([status("full")], nodes={NODE: node("full")})
+        return source, public, ci.finish(source, public, worker, RECIPIENT)
+
+    UNASSIGNED = dict(conclusion="cancelled", runner_name="", steps=[])
+    LOST = dict(conclusion="failure", runner_name="GitHub Actions 1", steps=[
+        dict(status="completed", conclusion="success"), dict(status="in_progress", conclusion=None),
+        dict(status="pending", conclusion=None)])
+
+    def test_runner_that_never_reached_a_verdict_is_rerun_within_its_limit(self):
+        for job, last in [(self.UNASSIGNED, 4), (self.LOST, 2)]:
+            for attempt in range(1, last + 1):
+                with self.subTest(job=job["conclusion"], attempt=attempt):
+                    source, public, result = self.lost_runner(job, attempt=attempt)
+                    retried = attempt < last
+                    self.assertEqual(result, "retried" if retried else "failed")
+                    self.assertEqual([path for path, _ in public.writes],
+                                     ["actions/runs/17/rerun-failed-jobs"] if retried else [])
+                    latest = source.rows[f"commits/{CANDIDATE.source_sha}/statuses"][0]
+                    self.assertEqual(latest["state"], "pending" if retried else "failure")
+                    self.assertEqual(latest["target_url"], run()["html_url"])
+
+    def test_check_failures_and_cancellations_are_never_rerun(self):
+        failed_then_lost = dict(self.LOST, steps=[dict(status="completed", conclusion="failure"),
+                                                  dict(status="pending", conclusion=None)])
+        failed = dict(self.LOST, steps=[dict(status="completed", conclusion="failure")])
+        timed_out = dict(self.LOST, conclusion="cancelled")
+        for jobs in [(failed,), (failed_then_lost,), (timed_out,), (self.UNASSIGNED, failed), ()]:
+            with self.subTest(jobs=jobs):
+                _, public, result = self.lost_runner(*jobs)
+                self.assertEqual(result, "failed")
+                self.assertFalse(public.writes)
+        public = FakeAPI(PUBLIC, rows={"actions/runs/17/jobs": [self.UNASSIGNED]})
+        self.assertIsNone(ci.runner_failure(public, run("full", conclusion="cancelled")))
+
+    def test_rerun_never_cancels_a_newer_active_worker(self):
+        _, public, result = self.lost_runner(self.UNASSIGNED, members=[dict(run_id=18)])
+        self.assertEqual(result, "failed")
+        self.assertFalse(public.writes)
 
     def test_unchanged_failure_and_missing_proof_do_not_automatically_retry(self):
         for previous in [status(phase="failed",url="https://github.com/owner/ci/actions/workflows/verify.yml"),status()]:
@@ -640,6 +688,36 @@ class ExecutionTests(unittest.TestCase):
             ("/usr/sbin/diskutil", "unmount", owned),
             ("rm", "-rf", worker.home),
         ])
+
+    def test_stalled_service_shutdown_still_stops_the_worker_and_collects_evidence(self):
+        worker = object.__new__(isolation.PrivateUser)
+        worker.home, worker.destination = self.root / "worker", self.root / "evidence"
+        worker.uid, worker.username = 60001, "ciworker"
+        worker.original_uid, worker.original_gid = 501, 20
+        worker.created, worker.moved, worker.macos = True, True, True
+        worker.logs = {}
+        for later, confirmed in [(0, True), (5, False)]:
+            worker.created = True
+            commands, killed = [], []
+            def sudo(*arguments, **_):
+                commands.append(arguments)
+                if arguments[0] == "pkill" and arguments[1] == "-KILL":
+                    killed.append(True)
+                if arguments[0] == "launchctl":
+                    if not killed:
+                        raise subprocess.TimeoutExpired(arguments, 60)
+                    return subprocess.CompletedProcess([], later)
+                return subprocess.CompletedProcess([], 0)
+            with self.subTest(confirmed=confirmed), patch.object(worker, "sudo", side_effect=sudo), \
+                    patch.object(worker, "active", side_effect=lambda: [] if killed else [9]), \
+                    patch.object(worker, "unmount_metal_toolchain"):
+                if confirmed:
+                    worker.close()
+                else:
+                    with self.assertRaisesRegex(isolation.CleanupError, "unconfirmed"):
+                        worker.close()
+                self.assertTrue(killed)
+                self.assertEqual(any("collect" in command for command in commands), confirmed)
 
     def test_cleanup_removes_owned_source_evidence_and_cache_but_preserves_ciphertext(self):
         root = self.root / "ci-private"
