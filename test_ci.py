@@ -948,7 +948,7 @@ class NativeCanaryOwnershipTests(unittest.TestCase):
                     if command[:3]==['xcrun','simctl','create']:return 'owned-device'
                     if command[:4]==['xcrun','simctl','list','devices']:
                         state='Shutdown' if 'available' in command else 'Booted'
-                        return json.dumps({'devices':{'com.apple.CoreSimulator.SimRuntime.iOS-27-0':
+                        return json.dumps({'devices':{'com.apple.CoreSimulator.SimRuntime.iOS-27-2':
                             [{'udid':'owned-device','state':state}]}})
                     raise AssertionError(command)
                 commands=[]
