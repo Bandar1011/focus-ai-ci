@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import ci
@@ -656,6 +656,27 @@ class ExecutionTests(unittest.TestCase):
                 try:os.kill(descendant,signal.SIGKILL)
                 except ProcessLookupError:pass
 
+    def test_stalled_sudo_and_ps_still_escalate_and_require_group_exit(self):
+        expired = subprocess.TimeoutExpired(["worker"], 3000)
+        for remaining in ("", "99 2485 R"):
+            worker, term, kill = Mock(pid=2485), Mock(), Mock()
+            worker.wait.side_effect = [expired, 0]
+            kill.wait.side_effect = subprocess.TimeoutExpired(["sudo"], 30)
+            probes = [subprocess.TimeoutExpired(["ps"], 5), "", remaining]
+            with self.subTest(remaining=remaining), \
+                    patch.object(subprocess, "Popen", side_effect=[worker, term, kill]) as start, \
+                    patch.object(subprocess, "check_output", side_effect=probes) as inspect, \
+                    patch.object(subprocess, "run", side_effect=AssertionError("must not kill sudo")):
+                with self.assertRaises(isolation.CleanupError if remaining else subprocess.TimeoutExpired) as raised:
+                    ci.run_private(["worker"], self.root, self.root/"timeout.log", {}, 3000, privileged=True)
+                if not remaining:
+                    self.assertIs(raised.exception, expired)
+                self.assertEqual([call.args[0] for call in start.call_args_list[1:]],
+                                 [["sudo", "-n", "/bin/kill", sig, "--", "-2485"] for sig in ("-TERM", "-KILL")])
+                kill.wait.assert_called_once_with(timeout=30)
+                kill.kill.assert_not_called()
+                self.assertTrue(all(call.kwargs["timeout"] == 5 for call in inspect.call_args_list))
+
     def test_privileged_account_setup_is_never_allowed_on_a_developer_machine(self):
         with patch.dict(os.environ,dict(GITHUB_ACTIONS="false")):
             with self.assertRaisesRegex(RuntimeError,"GitHub-hosted"):
@@ -703,6 +724,8 @@ class ExecutionTests(unittest.TestCase):
                 commands.append(arguments)
                 if arguments[0] == "pkill" and arguments[1] == "-KILL":
                     killed.append(True)
+                if arguments[:2] == ("pkill", "-TERM") and not confirmed:
+                    raise PermissionError("sudo could not be signalled")
                 if arguments[0] == "launchctl":
                     if not killed:
                         raise subprocess.TimeoutExpired(arguments, 60)

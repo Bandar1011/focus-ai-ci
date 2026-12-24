@@ -95,9 +95,19 @@ def collect_evidence(home, destination, source_uid, target_uid, target_gid):
 
 
 def active_group(group):
-    rows = subprocess.check_output(["ps", "-axo", "pid=,pgid=,stat="], text=True)
+    rows = subprocess.check_output(["ps", "-axo", "pid=,pgid=,stat="], text=True, timeout=5)
     return [int(parts[0]) for row in rows.splitlines() if len(parts := row.split()) == 3
             and int(parts[1]) == group and not parts[2].startswith("Z")]
+
+
+def sudo_stop(arguments, output, timeout):
+    # subprocess.run(timeout=...) tries to kill sudo as the runner on expiry,
+    # which can block or raise EPERM. Only use this for stop requests whose
+    # effects we independently verify before collecting any worker files.
+    helper = subprocess.Popen(["sudo", "-n", *arguments], stdin=subprocess.DEVNULL,
+                              stdout=output, stderr=subprocess.STDOUT)
+    helper.wait(timeout=timeout)
+    return helper
 
 
 def run_private(command, cwd, log, env, timeout, privileged=False):
@@ -110,10 +120,8 @@ def run_private(command, cwd, log, env, timeout, privileged=False):
             for sig, grace in [(signal.SIGTERM, 0.5), (signal.SIGKILL, 2)]:
                 if privileged:
                     try:
-                        subprocess.run(["sudo", "-n", "/bin/kill", "-" + signal.Signals(sig).name[3:],
-                                        "--", "-" + str(child.pid)], stdout=output,
-                                       stderr=subprocess.STDOUT, check=False, timeout=30)
-                    except subprocess.TimeoutExpired:
+                        sudo_stop(["/bin/kill", "-" + sig.name[3:], "--", "-" + str(child.pid)], output, 30)
+                    except (subprocess.TimeoutExpired, PermissionError):
                         pass  # The group check below decides whether it stopped.
                 else:
                     try:
@@ -121,8 +129,15 @@ def run_private(command, cwd, log, env, timeout, privileged=False):
                     except ProcessLookupError:
                         pass
                 deadline = time.monotonic() + grace
-                while active_group(child.pid) and time.monotonic() < deadline:
-                    time.sleep(0.05)
+                try:
+                    while active_group(child.pid):
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        break
+                except subprocess.TimeoutExpired:
+                    pass  # Still send KILL if the first inventory stalled.
             child.wait(timeout=5)
             if active_group(child.pid):
                 raise CleanupError("Owned command group remains active.")
@@ -147,8 +162,10 @@ class PrivateUser:
         self.created = False
         self.moved = False
 
-    def sudo(self, *arguments, check=True, timeout=60):
-        return subprocess.run(["sudo", "-n", *map(str, arguments)], check=check,
+    def sudo(self, *arguments, stop=False, timeout=60):
+        if stop:
+            return sudo_stop(arguments, self.logs["isolation.log"], timeout)
+        return subprocess.run(["sudo", "-n", *map(str, arguments)], check=True,
                               stdout=self.logs["isolation.log"], stderr=subprocess.STDOUT,
                               stdin=subprocess.DEVNULL, timeout=timeout)
 
@@ -231,7 +248,7 @@ class PrivateUser:
                  self.original, "isolation.log", env, 30)
 
     def active(self):
-        rows = subprocess.check_output(["ps", "-axo", "uid=,pid=,stat="], text=True)
+        rows = subprocess.check_output(["ps", "-axo", "uid=,pid=,stat="], text=True, timeout=10)
         return [int(parts[1]) for row in rows.splitlines() if len(parts := row.split()) == 3
                 and int(parts[0]) == self.uid and not parts[2].startswith("Z")]
 
@@ -250,8 +267,8 @@ class PrivateUser:
         if not self.macos:
             return True
         try:
-            stopped = self.sudo("launchctl", "bootout", "user/" + str(self.uid), check=False)
-        except subprocess.TimeoutExpired:
+            stopped = self.sudo("launchctl", "bootout", "user/" + str(self.uid), stop=True)
+        except (subprocess.TimeoutExpired, PermissionError):
             return False
         return stopped.returncode in {0, 113}
 
@@ -264,9 +281,12 @@ class PrivateUser:
                 for sig, grace in [("-TERM", 1), ("-KILL", 60)]:
                     deadline = time.monotonic() + grace
                     while True:
-                        self.sudo("pkill", sig, "-U", str(self.uid), check=False)
-                        time.sleep(0.05)
-                        if not self.active() or time.monotonic() >= deadline:
+                        try:
+                            self.sudo("pkill", sig, "-U", str(self.uid), stop=True)
+                            time.sleep(0.05)
+                            if not self.active() or time.monotonic() >= deadline:
+                                break
+                        except (subprocess.TimeoutExpired, PermissionError):
                             break
                 if self.active():
                     raise CleanupError("Private user processes remain; retain its workspace.")
