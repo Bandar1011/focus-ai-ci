@@ -11,7 +11,7 @@ NATIVE_TIMEOUT = 15 * 60
 
 
 NATIVE = r'''
-import json, os, pathlib, platform, subprocess, time
+import json, os, pathlib, platform, plistlib, subprocess, time
 root = pathlib.Path.cwd()
 developer = '/Applications/Xcode_27.0.app/Contents/Developer'
 os.environ['DEVELOPER_DIR'] = developer
@@ -37,6 +37,17 @@ try:
                'CODE_SIGNING_ALLOWED=NO']
     command += ['ARCHS='+platform.machine(), 'ONLY_ACTIVE_ARCH=YES']
     run('build',*command, 'build-for-testing')
+    # Use the public benchmark's quiet profile for this fresh device only.
+    # First-boot indexing and widget rendering can starve even simctl shutdown.
+    unused = (
+        "PosterBoard", "intelligenceplatformd", "intelligencecontextd", "intelligenceflowd", "siriinferenced",
+        "siriknowledged", "modelcatalogd", "triald", "assetsubscriptiond", "healthd", "healthappd", "homed",
+        "remindd", "calaccessd", "email.maild", "icloudmailagent", "dataaccess.dataaccessd", "searchd", "assetsd",
+        "chronod", "locationd", "mobiletimerd", "rapportd", "apsd")
+    state = pathlib.Path("/private/var/tmp") / ("com.apple.CoreSimulator.SimDevice." + device)
+    state.mkdir(mode=0o700, exist_ok=True)
+    with (state / "disabled.plist").open("xb") as overrides:
+        plistlib.dump({"com.apple." + name: True for name in unused}, overrides)
     run('boot-start','xcrun','simctl','boot',device)
     booted = True
     run('boot-ready','xcrun','simctl','bootstatus',device,'-b')

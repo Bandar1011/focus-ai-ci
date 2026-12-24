@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import signal
 import subprocess
@@ -978,7 +979,8 @@ class NativeCanaryOwnershipTests(unittest.TestCase):
         import isolation_canary
         for driver_uid, service_uid, expected_error in ((60001,60001,None), (60001,60001,'shutdown'),
                 (501,60001,'Native driver UID'),(60001,501,'Worker-owned CoreSimulatorService')):
-            with self.subTest(driver_uid=driver_uid,service_uid=service_uid,error=expected_error):
+            with self.subTest(driver_uid=driver_uid,service_uid=service_uid,error=expected_error), \
+                 tempfile.TemporaryDirectory() as state:
                 def output(command, **kwargs):
                     if command[:2]==['ps','-ww']:
                         return f'{service_uid} 123 /framework/CoreSimulatorService\n'
@@ -986,11 +988,19 @@ class NativeCanaryOwnershipTests(unittest.TestCase):
                     if command[:4]==['xcrun','simctl','list','devices']:
                         self.assertIn('available', command, "Do not list every device again during teardown")
                         return json.dumps({'devices':{'com.apple.CoreSimulator.SimRuntime.iOS-27-0':
-                            [{'udid':'owned-device','state':'Shutdown'}]}})
+                            [{'udid':'existing-device','state':'Shutdown'}]}})
                     raise AssertionError(command)
                 commands=[]
                 def run(command, **kwargs):
                     commands.append(list(command))
+                    if command[:3] == ("xcrun", "simctl", "boot"):
+                        self.assertEqual(command[3], "owned-device")
+                        overrides = Path(state) / "com.apple.CoreSimulator.SimDevice.owned-device/disabled.plist"
+                        self.assertEqual(list(Path(state).rglob("disabled.plist")), [overrides])
+                        disabled = plistlib.loads(overrides.read_bytes())
+                        self.assertEqual(len(disabled), 24)
+                        self.assertTrue(disabled["com.apple.chronod"])
+                        self.assertTrue(disabled["com.apple.apsd"])
                     if command[:2] == ("xcrun", "simctl") and command[2] in ("shutdown", "delete"):
                         self.assertEqual(kwargs["timeout"], 60)
                         self.assertTrue(kwargs["check"])
@@ -1002,7 +1012,8 @@ class NativeCanaryOwnershipTests(unittest.TestCase):
                      patch.object(subprocess,'run',side_effect=run), \
                      patch.object(subprocess,'Popen',side_effect=AssertionError('Process sampling is not ownership proof')), \
                      contextlib.redirect_stdout(io.StringIO()):
-                    program=compile(isolation_canary.NATIVE.replace('__EXPECTED_UID__','60001'),'native-canary','exec')
+                    source = isolation_canary.NATIVE.replace('__EXPECTED_UID__','60001').replace('/private/var/tmp', state)
+                    program = compile(source, 'native-canary', 'exec')
                     if expected_error == 'shutdown':
                         with self.assertRaises(subprocess.TimeoutExpired):exec(program,{})
                     elif expected_error:
