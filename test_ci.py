@@ -712,15 +712,16 @@ class ExecutionTests(unittest.TestCase):
             commands, killed = [], []
             def sudo(*arguments, **_):
                 commands.append(arguments)
-                if arguments[0] == "pkill" and arguments[1] == "-KILL":
-                    killed.append(True)
                 return subprocess.CompletedProcess([], 0)
-            def bootout(arguments, _output, timeout):
+            def stalled_until_killed(arguments, _output, timeout):
+                if arguments[:2] == ["pkill", "-KILL"]:
+                    killed.append(True)
+                    return 0
                 if not killed:
                     raise subprocess.TimeoutExpired(arguments, timeout)
                 return later
             with self.subTest(confirmed=confirmed), patch.object(worker, "sudo", side_effect=sudo), \
-                    patch.object(isolation, "try_sudo", side_effect=bootout), \
+                    patch.object(isolation, "try_sudo", side_effect=stalled_until_killed), \
                     patch.object(worker, "active", side_effect=lambda: [] if killed else [9]), \
                     patch.object(worker, "unmount_metal_toolchain"):
                 if confirmed:

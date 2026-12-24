@@ -269,7 +269,10 @@ class PrivateUser:
                 for sig, grace in [("-TERM", 1), ("-KILL", 60)]:
                     deadline = time.monotonic() + grace
                     while True:
-                        self.sudo("pkill", sig, "-U", str(self.uid), check=False)
+                        try:
+                            try_sudo(["pkill", sig, "-U", str(self.uid)], self.logs["isolation.log"], 60)
+                        except subprocess.TimeoutExpired:
+                            pass  # The process check below decides whether they stopped.
                         time.sleep(0.05)
                         if not self.active() or time.monotonic() >= deadline:
                             break
