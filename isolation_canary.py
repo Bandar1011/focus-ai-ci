@@ -23,11 +23,11 @@ def run(phase, *args):
     finally:
         print('native-canary phase='+phase+' elapsed='+str(round(time.monotonic()-started, 3)), flush=True)
 inventory = json.loads(subprocess.check_output(['xcrun','simctl','list','devices','available','--json']))['devices']
-devices = [d for runtime, group in inventory.items() if runtime.endswith('iOS-27-0') for d in group]
+devices = [d for runtime, group in inventory.items() if runtime.endswith('iOS-27-2') for d in group]
 assert devices and all(d['state'] == 'Shutdown' for d in devices)
 device = subprocess.check_output(['xcrun','simctl','create','CI Native Canary',
     'com.apple.CoreSimulator.SimDeviceType.iPhone-17',
-    'com.apple.CoreSimulator.SimRuntime.iOS-27-0'], text=True).strip()
+    'com.apple.CoreSimulator.SimRuntime.iOS-27-2'], text=True).strip()
 try:
     run('generate','xcodegen','generate')
     command = ['xcodebuild','-project','Canary.xcodeproj','-scheme','Canary','-configuration','Debug',
