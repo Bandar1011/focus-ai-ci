@@ -314,7 +314,7 @@ def restore_verified_pass(source, public, candidate, kind, pipeline_sha, recipie
 
 # Only directories absent from the native worker can be ignored. Unknown entries,
 # including project configuration and documentation with build inputs, stay in scope.
-NON_NATIVE = {"website", "app-store", "services", "supabase", "superwall"}
+NON_NATIVE = {"website", "app-store", "services", "supabase"}
 
 
 def native_inputs(source, tree):

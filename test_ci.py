@@ -172,6 +172,7 @@ class ControllerTests(unittest.TestCase):
         green = replace(CANDIDATE, control_sha=CANDIDATE.source_sha)
         proof = key(green, "full")
         for change, expected in (("website", "passed"), ("docs", "dispatched"),
+                                 ("superwall", "dispatched"),
                                  ("tests", "dispatched"), ("new", "dispatched"),
                                  ("truncated", "dispatched"), ("symlink", "dispatched")):
             with self.subTest(change=change):
@@ -181,7 +182,7 @@ class ControllerTests(unittest.TestCase):
                 for tree in ("changed", "other", "t"):
                     entries = [dict(path=name, mode="040000", type="tree",
                                     sha=tree if name == change or tree == "other" else "same")
-                               for name in ("website", "docs", "tests")]
+                               for name in ("website", "docs", "tests", "superwall")]
                     if change == "new" and tree == "changed":
                         entries.append(dict(path="extra", mode="100644", type="blob", sha="new"))
                     if change == "symlink" and tree == "changed":
