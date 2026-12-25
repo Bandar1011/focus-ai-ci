@@ -29,9 +29,6 @@ jobs:
   verify:
     if: github.ref == 'refs/heads/main'
     environment: ci
-    concurrency:
-      group: ${{ inputs.kind == 'full' && 'public-full' || format('quick-worker-{0}', github.run_id) }}
-      cancel-in-progress: false
     runs-on: ${{ inputs.kind == 'full' && 'xcode-27' || 'ubuntu-24.04' }}
     timeout-minutes: 65
     env:
