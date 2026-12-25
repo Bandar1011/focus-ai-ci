@@ -476,7 +476,7 @@ def route():
         slot = inputs.get("slot") or os.environ.get("CI_DEFAULT_SLOT", "")
         if kind not in {"quick", "full"} or not SLOT.fullmatch(slot):
             raise ValueError("Invalid controller route.")
-    group = "full" if kind == "full" else "quick-" + slot
+    group = f"{kind}-{slot}"
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write(f"kind={kind}\nslot={slot}\ngroup={group}\nrun_id={run_id}\n")
 

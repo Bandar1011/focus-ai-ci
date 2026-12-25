@@ -470,13 +470,14 @@ class ControllerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             event,output=Path(temporary)/"event.json",Path(temporary)/"output"
             values=dict(GITHUB_EVENT_PATH=str(event),GITHUB_OUTPUT=str(output),CI_DEFAULT_SLOT=CANDIDATE.slot)
-            for name,payload in [("workflow_dispatch",dict(inputs=dict(kind="quick",slot=CANDIDATE.slot))),
-                                  ("workflow_run",dict(workflow_run=run()))]:
-                event.write_text(json.dumps(payload));output.write_text("")
-                with patch.dict(os.environ,dict(values,GITHUB_EVENT_NAME=name)):
-                    ci.route()
-                self.assertIn("group=quick-"+CANDIDATE.slot,output.read_text())
-                self.assertIn("run_id="+("17" if name=="workflow_run" else ""),output.read_text())
+            for kind in ("quick", "full"):
+                for name,payload in [("workflow_dispatch",dict(inputs=dict(kind=kind,slot=CANDIDATE.slot))),
+                                     ("workflow_run",dict(workflow_run=run(kind)))]:
+                    event.write_text(json.dumps(payload));output.write_text("")
+                    with patch.dict(os.environ,dict(values,GITHUB_EVENT_NAME=name)):
+                        ci.route()
+                    self.assertIn(f"group={kind}-{CANDIDATE.slot}",output.read_text())
+                    self.assertIn("run_id="+("17" if name=="workflow_run" else ""),output.read_text())
 
     def test_surviving_completion_converges_latest_quick_head_without_repeating_full(self):
         latest = ci.Candidate("f"*40,"b"*40,"f"*40,CANDIDATE.slot)
